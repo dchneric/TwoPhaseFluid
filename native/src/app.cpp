@@ -506,6 +506,9 @@ struct App {
   enum { DRAG_NONE, DRAG_ORBIT, DRAG_STIR } drag = DRAG_NONE; int dx0 = 0, dy0 = 0; double stirX = 0, stirY = 0, stirVx = 0, stirVy = 0, stirT = 0;
   // command line
   std::string shotPath; double shotAfter = 8; double startWall = 0; bool shotDone = false;
+  // --record DIR: once the simulation reaches recUntil, replay [recFrom, recUntil] at recFps (simulated time)
+  // and write each rendered view as DIR/fNNNN.ppm; recOrbit turns the camera (rad per simulated second)
+  std::string recDir; double recFrom = 0, recUntil = 3, recFps = 25, recOrbit = 0, recScale = 0.5; bool recStarted = false; int recK = 0;
   std::string backendNameCached; std::string errorShown;
 
   int S(int v) const { return (int)std::lround(v * dpi); }
@@ -847,6 +850,18 @@ struct App {
   void tick() {
     const double now = wallMs(), wdt = (now - lastWall) / 1000; lastWall = now;
     consumeFrames();
+    if (!recDir.empty()) {
+      if (!recStarted) {
+        if (!frames.empty() && frames.back()->t >= recUntil) {
+          recStarted = true; replay = true; playing = false; running = false; sendControls(); recK = 0; scale = recScale;
+        }
+      }
+      if (recStarted) {
+        playT = recFrom + recK / recFps;
+        if (playT > recUntil + 1e-9) { recDir.clear(); PostMessageW(hwnd, WM_CLOSE, 0, 0); return; }
+        dirty = true;
+      }
+    }
     if (replay && playing && !frames.empty()) {
       playT += wdt * playSpeed;
       if (playT >= frames.back()->t) { playT = frames.back()->t; playing = false; setModeButtons(); }
@@ -884,8 +899,8 @@ struct App {
       TankXf T = alpha > 0 && fb != fa ? tankXf(fa->W, fa->tilt + (fb->tilt - fa->tilt) * alpha, fa->tankX + (fb->tankX - fa->tankX) * alpha)
                                        : tankXf(fa->W, fa->tilt, fa->tankX);
       const int rw = std::max(1, (int)(w * scale)), rh = std::max(1, (int)(h * scale));
-      if (!fa->phi3.empty()) R.drawReal3(*fa, *fb, alpha, cameraXf(cam), fa->liquid2 >= 0 ? liquidLook(0, dye) : L, liquid2Look(fa->liquid2), T, rw, rh, (float)fmod(now, 1000.0));
-      else R.drawReal(*fa, *fb, alpha, cameraXf(cam), L, T, rw, rh, (float)fmod(now, 1000.0));
+      if (!fa->phi3.empty()) R.drawReal3(*fa, *fb, alpha, cameraXf(cam), fa->liquid2 >= 0 ? liquidLook(0, dye) : L, liquid2Look(fa->liquid2), T, rw, rh, recStarted ? (float)playT : (float)fmod(now, 1000.0));
+      else R.drawReal(*fa, *fb, alpha, cameraXf(cam), L, T, rw, rh, recStarted ? (float)playT : (float)fmod(now, 1000.0));
     } else {
       const Frame& f = alpha > 0.5f ? *fb : *fa;
       float lo, hi; fieldRange(f, view3, lo, hi);
@@ -895,6 +910,13 @@ struct App {
     }
     R.present(w, h);
     SwapBuffers(viewDC);
+    if (recStarted && !recDir.empty()) {
+      std::vector<uint8_t> rgb = R.readOut();
+      char name[64]; sprintf_s(name, "\\f%04d.ppm", recK);
+      std::ofstream o(recDir + name, std::ios::binary);
+      o << "P6\n" << R.outW << " " << R.outH << "\n255\n"; o.write((const char*)rgb.data(), rgb.size());
+      recK++; cam.yaw += recOrbit / recFps;
+    }
     if (!shotPath.empty() && !shotDone && now - startWall > shotAfter * 1000) { shotDone = true; screenshot(); PostMessageW(hwnd, WM_CLOSE, 0, 0); }
   }
 
@@ -973,6 +995,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     else if (k == L"--liquid2") { optLiquid2 = (int)num(); i++; }
     else if (k == L"--screenshot") { std::wstring w = v; app.shotPath.assign(w.begin(), w.end()); i++; }
     else if (k == L"--after") { app.shotAfter = num(); i++; }
+    else if (k == L"--record") { std::wstring w = v; app.recDir.assign(w.begin(), w.end()); i++; }
+    else if (k == L"--from") { app.recFrom = num(); i++; }
+    else if (k == L"--until") { app.recUntil = num(); i++; }
+    else if (k == L"--fps") { app.recFps = num(); i++; }
+    else if (k == L"--orbit") { app.recOrbit = num(); i++; }
+    else if (k == L"--rscale") { app.recScale = num(); i++; }
   }
   LocalFree(argv);
 

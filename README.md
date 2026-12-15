@@ -1,10 +1,32 @@
 # Two-phase flow tank
 
-A water/air (or oil/air, glycerol/air) simulation in a tank, built on the
-incompressible Navier–Stokes equations with a sharp liquid–air interface and
-surface tension. The flow is solved on a 2D vertical section. The tank is
-rendered in 3D as that section extruded through a fixed depth of 12 cm, by
-GPU ray tracing.
+Liquid and air sloshing in a glass tank, simulated from the incompressible
+Navier–Stokes equations with sharp interfaces and surface tension, and drawn
+with a physically based ray tracer. Every clip below plays at true speed: the
+solver records frames as it runs, and the clips replay them.
+
+| | |
+|---|---|
+| ![Corner dam break in a 3D tank](docs/media/corner3d.webp) | ![Drop impact in a 3D tank](docs/media/drop3d.webp) |
+| **Corner dam break (3D).** A water column in one corner collapses, runs diagonally across the floor and climbs the far corner. | **Drop impact (3D).** A 64 mm drop hits the pool and sends a circular ring wave across the tank. |
+| ![Water, mineral oil and air dam break](docs/media/oil_dam3d.webp) | ![Fluorinated oil drop sinking through water](docs/media/fluoro_drop3d.webp) |
+| **Water + mineral oil + air (3D).** Two immiscible liquids and air, each pair with its own surface tension. | **Fluorinated oil drop (3D).** A drop of heavy oil (ρ = 1917 kg/m³) falls into water and sinks to the bottom. |
+| ![Rising air bubbles](docs/media/bubbles3d.webp) | ![Oil layer sloshing on water, 2D section](docs/media/oil_slosh2d.webp) |
+| **Rising air bubbles (3D).** | **Resonant sloshing, water + oil (2D section).** The tank is shaken at its first sloshing frequency. |
+| ![Dam break, 2D section](docs/media/dam2d.webp) | ![Dam break vorticity](docs/media/vort2d.webp) |
+| **Dam break (2D section, 192 × 120),** rendered as a tank of fixed depth. | **The same run, vorticity view:** the raw solver field with the interface drawn on top. |
+
+There are two versions:
+
+* **Browser version** (this folder: `index.html`, `solver.js`): a 2D vertical
+  section of the tank, rendered in 3D as that section extruded through a
+  fixed depth of 12 cm. Nothing to install.
+* **Native version** ([`native/`](native/README.md)): C++ with OpenMP + AVX2,
+  and OpenGL 4.3 compute shaders on the GPU, with a multigrid pressure solver.
+  It adds a full 3D tank and a second liquid (water + oil + air). All the clips
+  above come from it.
+
+The rest of this file documents the browser version.
 
 ## Run it
 

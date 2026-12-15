@@ -1,5 +1,9 @@
 # Two-phase flow tank — native C++ / GLSL version
 
+![Corner dam break in a 3D tank](../docs/media/corner3d.webp)
+
+More clips are in the [top-level README](../README.md).
+
 The same solver as the browser version (`../solver.js`), ported to C++. It has two back ends:
 
 | back end | what runs where |
@@ -26,7 +30,10 @@ The executable loads its shaders from `shaders\` next to it or one folder up, so
 - **Solver** chooses the back end. *Auto* uses the CPU for grids up to 128 × 80 and the GPU from 192 × 120 up.
 - **Replay** plays the recorded frames at true speed.
 
-**Command line:** `--scene dam|double|drop|bubbles|slosh|pool --grid 0..5 --backend auto|cpu|gpu --view 0..3 --tilt deg --screenshot out.png --after seconds`.
+**Command line:**
+- `--scene dam|double|drop|bubbles|slosh|pool|corner`, `--grid 0..11` (the Grid menu's order: 0–5 are 2D, 6–11 are 3D), `--liquid2 0|1|2` (mineral, silicone, fluorinated), `--backend auto|cpu|gpu`, `--view 0..3`, `--tilt deg`, `--yaw rad`, `--pitch rad`.
+- `--screenshot out.png --after seconds` saves the window after that many seconds of wall time and exits.
+- `--record DIR --until T [--from T0] [--fps 20] [--orbit rad/s] [--rscale 0.5]` runs the simulation to T, then replays [T0, T] at true speed and writes every rendered frame to `DIR\fNNNN.ppm`, turning the camera by `--orbit` per simulated second; then it exits. The clips in the top-level README were made this way and encoded to animated WebP.
 
 ## Multigrid preconditioner (`src/multigrid.h`, `K_PRE/K_POST/K_TAIL` in `solver.comp`)
 
@@ -107,7 +114,11 @@ Observations:
 
 **Multigrid coarse levels:** each coarse face coefficient is the mean of the fine faces it covers, multiplied by (area / distance) of the coarse cell. That factor is 2 in 3D and 1 in 2D, and it is what keeps the restriction Pᵀ consistent.
 
-**Running it:** 3D runs on the GPU only, with presets 3D 64 × 40 × 16 (interactive), 96 × 60 × 24 (replay) and 128 × 80 × 32. The scenario **Corner dam break (3D)** shows flow that varies across the depth.
+**Running it:** 3D runs on the GPU only. The app starts in 3D, on the Corner dam break. The Grid menu has two families of 3D tanks:
+- **Deep (0.3 m):** 48 × 30 × 24 (interactive, ~0.1–0.2× real time), 64 × 40 × 32 and 96 × 60 × 48 (replay). Flow across the depth is plainly visible.
+- **Slim (0.15 m):** 64 × 40 × 16, 96 × 60 × 24 and 128 × 80 × 32.
+
+Choosing a 3D grid moves the camera higher and further round so the depth shows; choosing **Corner dam break (3D)** on a 2D grid switches to the deep interactive tank.
 
 ### Three phases
 
