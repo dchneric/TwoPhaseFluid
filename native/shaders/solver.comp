@@ -1,0 +1,1093 @@
+// Two-phase Navier–Stokes on the GPU (OpenGL 4.3 compute).
+// One source, one kernel per K_* define; the host prepends #version, the grid
+// constants and the offsets (O_*) of every field inside the float buffer F.
+// Each kernel is a port of the matching CPU routine (cpu_solver.cpp / solver.js).
+
+#ifndef LSIZE
+#define LSIZE 256
+#endif
+layout(local_size_x = LSIZE) in;
+layout(std430, binding = 0) buffer FB { float F[]; };
+layout(std430, binding = 1) buffer SB { double S[]; };
+layout(std430, binding = 2) buffer IB { int IC[]; };
+layout(std140, binding = 3) uniform PB {
+  double tStop, dtCap;                  // halt at tStop; dt <= dtCap
+  float rhoL, rhoG, muL, muG;
+  float sigma, mAct, mX, mY;
+  float mVX, mVY, mR, pcgTol;
+  float omega, tilt, amp, ratio;        // tank tilt (rad), shake amplitude (m), frequency ratio
+  float grav, cfl, Wt, capF;
+  int nu, coarseSweeps, capOn, viscOn;
+  int forceDt, pcgIssued, pad0, pad1;
+};
+uniform int uA;
+uniform int uB;
+uniform int uC;
+
+#define GID int(gl_GlobalInvocationID.x)
+#define LID int(gl_LocalInvocationID.x)
+#define GRP int(gl_WorkGroupID.x)
+const float PI = 3.14159265358979;
+const float EPSH = 1.5 * HH;
+const float IH = 1.0 / HH;
+const float IH2 = 1.0 / (HH * HH);
+
+// scalar slots in S
+#define S_VOLT 0
+#define S_FLUX 1
+#define S_DRIFT 2
+#define S_DONE 3
+#define S_ITERS 4
+#define S_RN 5
+#define S_SIG 6   // 6, 7
+#define S_UMAXL 8
+#define S_BN 9
+#define S_VOLA 10
+#define S_T 11
+#define S_DT 12
+#define S_GX 13
+#define S_GY 14
+#define S_PHASE 15
+#define S_HALT 16
+#define S_STEPS 17
+#define S_UMAXA 18
+#define S_ITMAX 19
+#define S_UNCONV 20
+#define S_ITSUM 21
+#define S_NSTEP 22
+
+// per-step values computed on the GPU by K_DT
+#define dt float(S[S_DT])
+#define gx float(S[S_GX])
+#define gy float(S[S_GY])
+#define tol (pcgTol * HH / dt)
+#define HALTED (S[S_HALT] > 0.5)
+
+shared float redF[256];
+shared double redD[256];
+
+float groupSumF(float v) {
+  redF[LID] = v; barrier();
+  for (int s = 128; s > 0; s >>= 1) { if (LID < s) redF[LID] += redF[LID + s]; barrier(); }
+  float r = redF[0]; barrier(); return r;
+}
+float groupMaxF(float v) {
+  redF[LID] = v; barrier();
+  for (int s = 128; s > 0; s >>= 1) { if (LID < s) redF[LID] = max(redF[LID], redF[LID + s]); barrier(); }
+  float r = redF[0]; barrier(); return r;
+}
+double sumPartials(int base, int count) {
+  double a = 0.0;
+  for (int k = LID; k < count; k += 256) a += double(F[base + k]);
+  redD[LID] = a; barrier();
+  for (int s = 128; s > 0; s >>= 1) { if (LID < s) redD[LID] += redD[LID + s]; barrier(); }
+  double r = redD[0]; barrier(); return r;
+}
+float maxPartials(int base, int count) {
+  float a = 0.0;
+  for (int k = LID; k < count; k += 256) a = max(a, F[base + k]);
+  return groupMaxF(a);
+}
+bool pcgDone() { return S[S_DONE] > 0.5; }
+
+float heavL(float ph) {
+  if (ph < -EPSH) return 1.0; if (ph > EPSH) return 0.0;
+  return 0.5 * (1.0 - ph / EPSH - sin(PI * ph / EPSH) / PI);
+}
+float deltaF(float ph) {
+  if (ph <= -EPSH || ph >= EPSH) return 0.0;
+  return 0.5 / EPSH * (1.0 + cos(PI * ph / EPSH));
+}
+
+// ------------------------------------------------------------------ sampling
+float bil(int base, int w, int mi, int mj, float x, float y) {
+  x = clamp(x, 0.0, float(mi)); y = clamp(y, 0.0, float(mj));
+  int i = min(int(x), mi - 1), j = min(int(y), mj - 1);
+  float fx = x - float(i), fy = y - float(j); int k = base + i + j * w;
+  float a = F[k], b = F[k + 1], c = F[k + w], d = F[k + w + 1];
+  return (a + (b - a) * fx) * (1.0 - fy) + (c + (d - c) * fx) * fy;
+}
+float bilMM(int base, int w, int mi, int mj, float x, float y, out float mn, out float mx) {
+  x = clamp(x, 0.0, float(mi)); y = clamp(y, 0.0, float(mj));
+  int i = min(int(x), mi - 1), j = min(int(y), mj - 1);
+  float fx = x - float(i), fy = y - float(j); int k = base + i + j * w;
+  float a = F[k], b = F[k + 1], c = F[k + w], d = F[k + w + 1];
+  mn = min(min(a, b), min(c, d)); mx = max(max(a, b), max(c, d));
+  return (a + (b - a) * fx) * (1.0 - fy) + (c + (d - c) * fx) * fy;
+}
+// RK2 midpoint trace through the extended liquid velocity (grid units)
+vec2 traceG(float X, float Y, float d) {
+  float ax = bil(O_UE, NX + 1, NX, NY - 1, X, Y - 0.5), ay = bil(O_VE, NX, NX - 1, NY, X - 0.5, Y);
+  float mx = X + 0.5 * d * ax, my = Y + 0.5 * d * ay;
+  float bx = bil(O_UE, NX + 1, NX, NY - 1, mx, my - 0.5), by = bil(O_VE, NX, NX - 1, NY, mx - 0.5, my);
+  return vec2(X + d * bx, Y + d * by);
+}
+// geometry of sample point kind (0 cell, 1 u-face, 2 v-face)
+void kindInfo(int kind, out int ni, out int mi, out int mj, out float ox, out float oy, out int fwd) {
+  if (kind == 0) { ni = NX; ox = 0.5; oy = 0.5; mi = NX - 1; mj = NY - 1; fwd = O_FWD; }
+  else if (kind == 1) { ni = NX + 1; ox = 0.0; oy = 0.5; mi = NX; mj = NY - 1; fwd = O_FWD + NC; }
+  else { ni = NX; ox = 0.5; oy = 0.0; mi = NX - 1; mj = NY; fwd = O_FWD + NC + NU; }
+}
+
+float mm(float x, float y) { return x * y <= 0.0 ? 0.0 : (abs(x) < abs(y) ? x : y); }
+float crossing(float a, float b, float d2) {
+  float s;
+  if (abs(d2) < 1e-10 * (abs(a) + abs(b))) s = a / (a - b);
+  else {
+    float A = 0.5 * d2, B = b - a - 0.5 * d2, C = a;
+    float disc = B * B - 4.0 * A * C;
+    if (disc < 0.0) s = a / (a - b);
+    else {
+      float sq = sqrt(disc);
+      float q = -0.5 * (B + (B >= 0.0 ? sq : -sq));
+      float r1 = q / A, r2 = q != 0.0 ? C / q : r1;
+      if (r1 >= 0.0 && r1 <= 1.0) s = r1; else if (r2 >= 0.0 && r2 <= 1.0) s = r2; else s = a / (a - b);
+    }
+  }
+  return clamp(s, 1e-6, 1.0 - 1e-6);
+}
+
+// curvature of the level set at cell (i, j), shifted to the interface
+float curvAt(int i, int j) {
+  int c = i + j * NX; float p = F[O_PHI + c];
+  if (abs(p) > 3.0 * HH) return 0.0;
+  int im = max(i - 1, 0), ip = min(i + 1, NX - 1), jm = max(j - 1, 0), jp = min(j + 1, NY - 1);
+  float pl = F[O_PHI + im + j * NX], pr = F[O_PHI + ip + j * NX], pb = F[O_PHI + i + jm * NX], pt = F[O_PHI + i + jp * NX];
+  float px = (pr - pl) * 0.5 * IH, py = (pt - pb) * 0.5 * IH;
+  float pxx = (pr - 2.0 * p + pl) * IH2, pyy = (pt - 2.0 * p + pb) * IH2;
+  float pxy = (F[O_PHI + ip + jp * NX] - F[O_PHI + ip + jm * NX] - F[O_PHI + im + jp * NX] + F[O_PHI + im + jm * NX]) * 0.25 * IH2;
+  float g2 = px * px + py * py, k = 0.0;
+  if (g2 > 1e-10) k = (pxx * py * py - 2.0 * px * py * pxy + pyy * px * px) / (g2 * sqrt(g2));
+  float den = max(1.0 - p * k, 0.25);
+  return clamp(k / den, -IH, IH);
+}
+
+// A x at level l (generic, guarded)
+float applyAL(int ad, int axo, int ayo, int xo, int nx, int ny, int i, int j) {
+  int c = i + j * nx;
+  float s = F[ad + c] * F[xo + c];
+  if (i + 1 < nx) s += F[axo + c] * F[xo + c + 1];
+  if (i > 0) s += F[axo + c - 1] * F[xo + c - 1];
+  if (j + 1 < ny) s += F[ayo + c] * F[xo + c + nx];
+  if (j > 0) s += F[ayo + c - nx] * F[xo + c - nx];
+  return s;
+}
+float mgW(int i, int I, int nCoarse) {
+  int own = i >> 1, nb = (i & 1) != 0 ? own + 1 : own - 1;
+  if (nb < 0 || nb >= nCoarse) nb = own;
+  return (own == I ? 0.75 : 0.0) + (nb == I ? 0.25 : 0.0);
+}
+
+// =================================================================== kernels
+#ifdef K_DT
+// One work group, start of every step: tank motion -> gravity, stable time
+// step (CFL on liquid faces, 3h/|u| everywhere, gravity, capillary, viscous),
+// landing exactly on tStop, after which the step is skipped (halt).
+void main() {
+  double t = S[S_T];
+  float umL = maxPartials(O_PUL, NGC), umA = maxPartials(O_PUA, NGF);
+  if (LID != 0) return;
+  if (t >= tStop - 1e-12) { S[S_HALT] = 1.0; return; }
+  S[S_HALT] = 0.0;
+  float d = float(S[S_VOLT]) / Wt;
+  float w = sqrt(PI * grav / Wt * tanh(PI * d / Wt)) * ratio;
+  double ph = S[S_PHASE];
+  float gxv = -grav * sin(tilt) + amp * w * w * sin(float(ph));
+  float gyv = -grav * cos(tilt);
+  double dtv;
+  if (forceDt != 0) dtv = dtCap;
+  else {
+    float m = 1.0 / 120.0;
+    if (umL > 1e-9) m = min(m, cfl * HH / umL);
+    if (umA > 1e-9) m = min(m, 3.0 * HH / umA);
+    float gm = sqrt(gxv * gxv + gyv * gyv);
+    if (gm > 0.0) m = min(m, sqrt(HH / gm));
+    if (sigma > 0.0) m = min(m, 0.8 * sqrt(0.5 * (rhoL + rhoG) * HH * HH * HH / (2.0 * PI * sigma)));
+    m = min(m, 0.15 * HH * HH / max(muL / rhoL, muG / rhoG));
+    dtv = min(double(m), dtCap);
+    double remain = tStop - t;
+    if (dtv >= remain - 1e-12) dtv = remain; else if (dtv > 0.5 * remain) dtv = 0.5 * remain;
+  }
+  double tn = t + dtv;
+  if (tn > tStop - 1e-12) tn = tStop;
+  S[S_DT] = dtv; S[S_GX] = double(gxv); S[S_GY] = double(gyv);
+  S[S_UMAXL] = double(umL); S[S_UMAXA] = double(umA);
+  S[S_PHASE] = mod(ph + double(w) * dtv, 6.283185307179586);
+  S[S_T] = tn; S[S_STEPS] += 1.0;
+}
+#endif
+
+#ifdef K_START
+// copy u,v -> uE,vE; liquid-face masks; top-outflow flux (work group 0)
+void main() {
+  if (HALTED) return;
+  int k = GID;
+  if (k < NU) {
+    float u = F[O_U + k]; F[O_UE + k] = u;
+    int i = k % (NX + 1), j = k / (NX + 1);
+    bool l = i > 0 && F[O_PHI + i - 1 + j * NX] < 0.0, r = i < NX && F[O_PHI + i + j * NX] < 0.0;
+    F[O_KU + k] = (l || r) ? 1.0 : 0.0;
+  } else if (k < NU + NV) {
+    k -= NU;
+    float v = F[O_V + k]; F[O_VE + k] = v;
+    int i = k % NX, j = k / NX;
+    bool b = j > 0 && F[O_PHI + i + (j - 1) * NX] < 0.0, t = j < NY && F[O_PHI + i + j * NX] < 0.0;
+    F[O_KV + k] = (b || t) ? 1.0 : 0.0;
+  }
+  if (GRP == 0) {
+    float f = 0.0;
+    for (int i = LID; i < NX; i += 256) { float vt = F[O_V + i + NY * NX]; if (vt > 0.0) f += vt * heavL(F[O_PHI + i + (NY - 1) * NX]); }
+    f = groupSumF(f);
+    if (LID == 0) { S[S_FLUX] = double(f); S[S_VOLT] -= double(f) * double(HH) * double(dt); IC[0] = 0; }
+  }
+}
+#endif
+
+#ifdef K_EXT
+// one layer of liquid-velocity extrapolation; uA = mask parity
+void main() {
+  if (HALTED) return;
+  int k = GID;
+  int src = uA == 0 ? 0 : 1;
+  if (k < NU) {
+    int mS = src == 0 ? O_KU : O_KU2, mD = src == 0 ? O_KU2 : O_KU;
+    int i = k % (NX + 1), j = k / (NX + 1);
+    if (F[mS + k] > 0.5 || i == 0 || i == NX) { F[mD + k] = F[mS + k]; return; }
+    float s = 0.0; int n = 0;
+    if (F[mS + k - 1] > 0.5) { s += F[O_UE + k - 1]; n++; }
+    if (F[mS + k + 1] > 0.5) { s += F[O_UE + k + 1]; n++; }
+    if (j > 0 && F[mS + k - NX - 1] > 0.5) { s += F[O_UE + k - NX - 1]; n++; }
+    if (j < NY - 1 && F[mS + k + NX + 1] > 0.5) { s += F[O_UE + k + NX + 1]; n++; }
+    if (n > 0) { F[O_UE + k] = s / float(n); F[mD + k] = 1.0; } else F[mD + k] = 0.0;
+  } else if (k < NU + NV) {
+    k -= NU;
+    int mS = src == 0 ? O_KV : O_KV2, mD = src == 0 ? O_KV2 : O_KV;
+    int i = k % NX, j = k / NX;
+    if (F[mS + k] > 0.5 || j == 0) { F[mD + k] = F[mS + k]; return; }
+    float s = 0.0; int n = 0;
+    if (i > 0 && F[mS + k - 1] > 0.5) { s += F[O_VE + k - 1]; n++; }
+    if (i < NX - 1 && F[mS + k + 1] > 0.5) { s += F[O_VE + k + 1]; n++; }
+    if (F[mS + k - NX] > 0.5) { s += F[O_VE + k - NX]; n++; }
+    if (j < NY && F[mS + k + NX] > 0.5) { s += F[O_VE + k + NX]; n++; }
+    if (n > 0) { F[O_VE + k] = s / float(n); F[mD + k] = 1.0; } else F[mD + k] = 0.0;
+  }
+}
+#endif
+
+#ifdef K_ADV1
+// MacCormack forward (semi-Lagrangian) pass for phi, u, v at once
+void main() {
+  if (HALTED) return;
+  int k = GID; if (k >= NC + NU + NV) return;
+  int kind = k < NC ? 0 : (k < NC + NU ? 1 : 2);
+  int kk = kind == 0 ? k : (kind == 1 ? k - NC : k - NC - NU);
+  int ni, mi, mj, fwd; float ox, oy; kindInfo(kind, ni, mi, mj, ox, oy, fwd);
+  int src = kind == 0 ? O_PHI : (kind == 1 ? O_UE : O_VE);
+  int i = kk % ni, j = kk / ni;
+  float dts = dt * IH;
+  vec2 tp = traceG(float(i) + ox, float(j) + oy, -dts);
+  float lo, hi;
+  float val = bilMM(src, ni, mi, mj, tp.x - ox, tp.y - oy, lo, hi);
+  if (kind == 0 && tp.y > float(NY)) { // came in through the open top: outside is air
+    float da = (tp.y - float(NY)) * HH;
+    if (val < da) val = da;
+    lo = min(lo, val); hi = max(hi, val);
+  }
+  F[O_FWD + k] = val; F[O_MN + k] = lo; F[O_MX + k] = hi;
+}
+#endif
+
+#ifdef K_ADV2P
+// MacCormack correction for phi -> phiN
+void main() {
+  if (HALTED) return;
+  int c = GID; if (c >= NC) return;
+  int i = c % NX, j = c / NX;
+  float dts = dt * IH;
+  vec2 tp = traceG(float(i) + 0.5, float(j) + 0.5, dts);
+  float rev = bil(O_FWD, NX, NX - 1, NY - 1, tp.x - 0.5, tp.y - 0.5);
+  float f = F[O_FWD + c];
+  float val = f + 0.5 * (F[O_PHI + c] - rev);
+  if (val < F[O_MN + c] || val > F[O_MX + c]) val = f;
+  F[O_PHIN + c] = val;
+}
+#endif
+
+#ifdef K_ADV2V
+// MacCormack correction for u, v (first order within 2h of the interface); walls
+void main() {
+  if (HALTED) return;
+  int k = GID; if (k >= NU + NV) return;
+  int kind = k < NU ? 1 : 2; int kk = kind == 1 ? k : k - NU;
+  int ni, mi, mj, fwd; float ox, oy; kindInfo(kind, ni, mi, mj, ox, oy, fwd);
+  int i = kk % ni, j = kk / ni;
+  int outO = kind == 1 ? O_U : O_V, srcO = kind == 1 ? O_UE : O_VE;
+  int g = O_FWD + NC + k; // global index of this sample in the fwd/mn/mx arrays
+  if ((kind == 1 && (i == 0 || i == NX)) || (kind == 2 && j == 0)) { F[outO + kk] = 0.0; return; }
+  float pa, pb;
+  if (kind == 1) { pa = F[O_PHIN + max(i - 1, 0) + j * NX]; pb = F[O_PHIN + min(i, NX - 1) + j * NX]; }
+  else { pa = F[O_PHIN + i + max(j - 1, 0) * NX]; pb = F[O_PHIN + i + min(j, NY - 1) * NX]; }
+  const float band = 2.0 * HH;
+  if (abs(pa) < band || abs(pb) < band || pa * pb <= 0.0) { F[outO + kk] = F[g]; return; }
+  float dts = dt * IH;
+  vec2 tp = traceG(float(i) + ox, float(j) + oy, dts);
+  float rev = bil(fwd, ni, mi, mj, tp.x - ox, tp.y - oy);
+  float f = F[g];
+  float val = f + 0.5 * (F[srcO + kk] - rev);
+  int gm = O_MN + NC + k, gx2 = O_MX + NC + k;
+  if (val < F[gm] || val > F[gx2]) val = f;
+  F[outO + kk] = val;
+}
+#endif
+
+#ifdef K_RIPREP
+// phi0 = phiN; sub-cell interface distances for the re-initialisation
+float crossXat(int i, int j) { // pair (i,j)-(i+1,j)
+  int c = O_PHIN + i + j * NX; float a = F[c], b = F[c + 1];
+  if (a * b >= 0.0) return -1.0;
+  float dl = i > 0 ? F[c - 1] - 2.0 * a + b : a - 2.0 * b + (i + 2 < NX ? F[c + 2] : b);
+  float dr = i + 2 < NX ? a - 2.0 * b + F[c + 2] : dl;
+  return crossing(a, b, mm(dl, dr));
+}
+float crossYat(int i, int j) { // pair (i,j)-(i,j+1)
+  int c = O_PHIN + i + j * NX; float a = F[c], b = F[c + NX];
+  if (a * b >= 0.0) return -1.0;
+  float dl = j > 0 ? F[c - NX] - 2.0 * a + b : a - 2.0 * b + (j + 2 < NY ? F[c + 2 * NX] : b);
+  float dr = j + 2 < NY ? a - 2.0 * b + F[c + 2 * NX] : dl;
+  return crossing(a, b, mm(dl, dr));
+}
+void main() {
+  if (HALTED) return;
+  int c = GID; if (c >= NC) return;
+  int i = c % NX, j = c / NX;
+  F[O_PHI0 + c] = F[O_PHIN + c];
+  float s;
+  s = i < NX - 1 ? crossXat(i, j) : -1.0;  F[O_GXP + c] = s >= 0.0 ? s * HH : 0.0;
+  s = i > 0 ? crossXat(i - 1, j) : -1.0;   F[O_GXM + c] = s >= 0.0 ? (1.0 - s) * HH : 0.0;
+  s = j < NY - 1 ? crossYat(i, j) : -1.0;  F[O_GYP + c] = s >= 0.0 ? s * HH : 0.0;
+  s = j > 0 ? crossYat(i, j - 1) : -1.0;   F[O_GYM + c] = s >= 0.0 ? (1.0 - s) * HH : 0.0;
+}
+#endif
+
+#ifdef K_RIUPD
+// one re-initialisation iteration; uA = 0: phiN -> phi, 1: phi -> phiN
+float dxxAt(int src, int i, int j) {
+  int c = src + i + j * NX; float p = F[c];
+  return ((i < NX - 1 ? F[c + 1] : p) - 2.0 * p + (i > 0 ? F[c - 1] : p)) * IH2;
+}
+float dyyAt(int src, int i, int j) {
+  int c = src + i + j * NX; float p = F[c];
+  return ((j < NY - 1 ? F[c + NX] : p) - 2.0 * p + (j > 0 ? F[c - NX] : p)) * IH2;
+}
+void main() {
+  if (HALTED) return;
+  int c = GID; if (c >= NC) return;
+  int src = uA == 0 ? O_PHIN : O_PHI, dst = uA == 0 ? O_PHI : O_PHIN;
+  int i = c % NX, j = c / NX;
+  float p = F[src + c], p0 = F[O_PHI0 + c];
+  if (p0 == 0.0) { F[dst + c] = 0.0; return; }
+  float dxc = dxxAt(src, i, j), dyc = dyyAt(src, i, j);
+  float xl = i > 0 ? dxxAt(src, i - 1, j) : dxc, xr = i < NX - 1 ? dxxAt(src, i + 1, j) : dxc;
+  float yb = j > 0 ? dyyAt(src, i, j - 1) : dyc, yt = j < NY - 1 ? dyyAt(src, i, j + 1) : dyc;
+  float mxl = mm(dxc, xl), mxr = mm(dxc, xr), myb = mm(dyc, yb), myt = mm(dyc, yt);
+  float dmin = HH, a, b, cc, d, g;
+  g = F[O_GXM + c];
+  if (g > 0.0) { a = p / g + 0.5 * g * mxl; dmin = min(dmin, g); }
+  else a = i > 0 ? (p - F[src + c - 1]) * IH + 0.5 * HH * mxl : 0.0;
+  g = F[O_GXP + c];
+  if (g > 0.0) { b = -p / g - 0.5 * g * mxr; dmin = min(dmin, g); }
+  else b = i < NX - 1 ? (F[src + c + 1] - p) * IH - 0.5 * HH * mxr : 0.0;
+  g = F[O_GYM + c];
+  if (g > 0.0) { cc = p / g + 0.5 * g * myb; dmin = min(dmin, g); }
+  else cc = j > 0 ? (p - F[src + c - NX]) * IH + 0.5 * HH * myb : 0.0;
+  g = F[O_GYP + c];
+  if (g > 0.0) { d = -p / g - 0.5 * g * myt; dmin = min(dmin, g); }
+  else d = j < NY - 1 ? (F[src + c + NX] - p) * IH - 0.5 * HH * myt : 0.0;
+  float G;
+  if (p0 > 0.0) {
+    float ap = max(a, 0.0), bm = min(b, 0.0), cp = max(cc, 0.0), dm = min(d, 0.0);
+    G = sqrt(max(ap * ap, bm * bm) + max(cp * cp, dm * dm)) - 1.0;
+    F[dst + c] = p - 0.45 * dmin * G;
+  } else {
+    float am = min(a, 0.0), bp = max(b, 0.0), cm = min(cc, 0.0), dp = max(d, 0.0);
+    G = sqrt(max(am * am, bp * bp) + max(cm * cm, dp * dp)) - 1.0;
+    F[dst + c] = p + 0.45 * dmin * G;
+  }
+}
+#endif
+
+#ifdef K_VOLSUM
+// partial sums of the smoothed liquid indicator and delta; uA = 0: phi, 1: phiN
+void main() {
+  if (HALTED) return;
+  int c = GID; int src = uA == 0 ? O_PHI : O_PHIN;
+  float ph = c < NC ? F[src + c] : 1e9;
+  float a = groupSumF(c < NC ? heavL(ph) : 0.0);
+  float l = groupSumF(c < NC ? deltaF(ph) : 0.0);
+  if (LID == 0) { F[O_PA + GRP] = a; F[O_PB + GRP] = l; }
+}
+#endif
+
+#ifdef K_VOLAPPLY
+// global volume correction phi = src + (A - A0)/L (uB = 1: initialise A0 = A, no shift)
+void main() {
+  if (HALTED) return;
+  int c = GID; int src = uA == 0 ? O_PHI : O_PHIN;
+  double h2 = double(HH) * double(HH);
+  double A = sumPartials(O_PA, NGC) * h2, L = sumPartials(O_PB, NGC) * h2;
+  double shift = 0.0;
+  if (uB == 1) { if (GRP == 0 && LID == 0) { S[S_VOLT] = A; S[S_DRIFT] = 0.0; S[S_VOLA] = A; } }
+  else {
+    double T = S[S_VOLT];
+    if (L > 0.0 && T > 0.0) shift = (A - T) / L;
+    if (GRP == 0 && LID == 0) { S[S_DRIFT] = T > 0.0 ? (A - T) / T : 0.0; S[S_VOLA] = A; }
+  }
+  if (c < NC) F[O_PHI + c] = F[src + c] + float(shift);
+}
+#endif
+
+#ifdef K_TAU
+// viscous stresses: cell tau_xx, tau_yy; node tau_xy (stress-free top)
+void main() {
+  if (HALTED) return;
+  int k = GID;
+  if (k < NC) {
+    int i = k % NX, j = k / NX;
+    float mu = muG + (muL - muG) * heavL(F[O_PHI + k]);
+    F[O_TXX + k] = 2.0 * mu * (F[O_U + i + 1 + j * (NX + 1)] - F[O_U + i + j * (NX + 1)]) * IH;
+    F[O_TYY + k] = 2.0 * mu * (F[O_V + i + (j + 1) * NX] - F[O_V + i + j * NX]) * IH;
+  } else if (k < NC + (NX + 1) * (NY + 1)) {
+    int n = k - NC; int i = n % (NX + 1), j = n / (NX + 1);
+    if (j == NY) { F[O_TXY + n] = 0.0; return; }
+    int im = max(i - 1, 0), ip = min(i, NX - 1), jm = max(j - 1, 0), jp = min(j, NY - 1);
+    float phN = 0.25 * (F[O_PHI + im + jm * NX] + F[O_PHI + ip + jm * NX] + F[O_PHI + im + jp * NX] + F[O_PHI + ip + jp * NX]);
+    float mu = muG + (muL - muG) * heavL(phN);
+    float dudy = j == 0 ? 2.0 * F[O_U + i] * IH : (F[O_U + i + j * (NX + 1)] - F[O_U + i + (j - 1) * (NX + 1)]) * IH;
+    float dvdx;
+    if (i == 0) dvdx = 2.0 * F[O_V + j * NX] * IH;
+    else if (i == NX) dvdx = -2.0 * F[O_V + NX - 1 + j * NX] * IH;
+    else dvdx = (F[O_V + i + j * NX] - F[O_V + i - 1 + j * NX]) * IH;
+    F[O_TXY + n] = mu * (dudy + dvdx);
+  }
+}
+#endif
+
+#ifdef K_VISCUPD
+void main() {
+  if (HALTED) return;
+  int k = GID; int nu1 = NX + 1;
+  if (k < NU) {
+    int i = k % nu1, j = k / nu1;
+    if (i == 0 || i == NX) return;
+    int c = i + j * NX;
+    float f = (F[O_TXX + c] - F[O_TXX + c - 1]) * IH + (F[O_TXY + i + (j + 1) * nu1] - F[O_TXY + i + j * nu1]) * IH;
+    float rho = rhoG + (rhoL - rhoG) * heavL(0.5 * (F[O_PHI + c] + F[O_PHI + c - 1]));
+    F[O_UN + k] = F[O_U + k] + dt * f / rho;
+  } else if (k < NU + NV) {
+    k -= NU; int i = k % NX, j = k / NX;
+    if (j == 0 || j == NY) return;
+    int c = k;
+    float f = (F[O_TXY + i + 1 + j * nu1] - F[O_TXY + i + j * nu1]) * IH + (F[O_TYY + c] - F[O_TYY + c - NX]) * IH;
+    float rho = rhoG + (rhoL - rhoG) * heavL(0.5 * (F[O_PHI + c] + F[O_PHI + c - NX]));
+    F[O_VN + k] = F[O_V + k] + dt * f / rho;
+  }
+}
+#endif
+
+#ifdef K_FORCES
+// u (or viscous uN) + g dt + paddle; walls
+void main() {
+  if (HALTED) return;
+  int k = GID; float rate = min(1.0, dt * 60.0), r2 = mR * mR;
+  if (k < NU) {
+    int i = k % (NX + 1), j = k / (NX + 1);
+    if (i == 0 || i == NX) { F[O_U + k] = 0.0; return; }
+    float val = (viscOn != 0 ? F[O_UN + k] : F[O_U + k]) + gx * dt;
+    if (mAct > 0.5) {
+      float dx = float(i) * HH - mX, dy = (float(j) + 0.5) * HH - mY, d2 = dx * dx + dy * dy;
+      if (d2 < r2) { float w = 1.0 - d2 / r2; val += rate * w * w * (mVX - val); }
+    }
+    F[O_U + k] = val;
+  } else if (k < NU + NV) {
+    k -= NU; int i = k % NX, j = k / NX;
+    if (j == 0) { F[O_V + k] = 0.0; return; }
+    float val = (viscOn != 0 && j < NY ? F[O_VN + k] : F[O_V + k]) + gy * dt;
+    if (mAct > 0.5) {
+      float dx = (float(i) + 0.5) * HH - mX, dy = float(j) * HH - mY, d2 = dx * dx + dy * dy;
+      if (d2 < r2) { float w = 1.0 - d2 / r2; val += rate * w * w * (mVY - val); }
+    }
+    F[O_V + k] = val;
+  }
+}
+#endif
+
+#ifdef K_PFACES
+// ghost-fluid face coefficients beta = 1/rho_eff and jump terms c = +-sigma kappa
+float faceB(float pL, float pR, float kL, float kR, out float cj) {
+  bool lL = pL < 0.0, lR = pR < 0.0;
+  if (lL == lR) { cj = 0.0; return lL ? 1.0 / rhoL : 1.0 / rhoG; }
+  float th = clamp(pL / (pL - pR), 0.0, 1.0);
+  float rhoE = th * (lL ? rhoL : rhoG) + (1.0 - th) * (lR ? rhoL : rhoG);
+  float J = sigma * ((1.0 - th) * kL + th * kR);
+  cj = lL ? J : -J;
+  return 1.0 / rhoE;
+}
+void main() {
+  if (HALTED) return;
+  int k = GID; float cj = 0.0;
+  if (k < NU) {
+    int i = k % (NX + 1), j = k / (NX + 1);
+    if (i == 0 || i == NX) { F[O_BU + k] = 0.0; F[O_CU + k] = 0.0; return; }
+    int L = i - 1 + j * NX, R = L + 1;
+    float pL = F[O_PHI + L], pR = F[O_PHI + R];
+    float kL = 0.0, kR = 0.0;
+    if ((pL < 0.0) != (pR < 0.0)) { kL = curvAt(i - 1, j); kR = curvAt(i, j); }
+    F[O_BU + k] = faceB(pL, pR, kL, kR, cj); F[O_CU + k] = cj;
+  } else if (k < NU + NV) {
+    k -= NU; int i = k % NX, j = k / NX;
+    if (j == 0) { F[O_BV + k] = 0.0; F[O_CV + k] = 0.0; return; }
+    if (j == NY) {
+      F[O_BV + k] = 0.0; F[O_CV + k] = 0.0;
+      F[O_BT + i] = F[O_PHI + i + (NY - 1) * NX] < 0.0 ? 1.0 / rhoL : 1.0 / rhoG;
+      return;
+    }
+    int B = i + (j - 1) * NX, T = B + NX;
+    float pB = F[O_PHI + B], pT = F[O_PHI + T];
+    float kB = 0.0, kT = 0.0;
+    if ((pB < 0.0) != (pT < 0.0)) { kB = curvAt(i, j - 1); kT = curvAt(i, j); }
+    F[O_BV + k] = faceB(pB, pT, kB, kT, cj); F[O_CV + k] = cj;
+  }
+}
+#endif
+
+#ifdef K_PCELLS
+// pressure matrix rows, right-hand side, level-0 multigrid data
+void main() {
+  if (HALTED) return;
+  int c = GID; if (c >= NC) return;
+  int i = c % NX, j = c / NX, nu1 = NX + 1;
+  int kl = i + j * nu1, kr = kl + 1, kb = c, kt = c + NX;
+  float bt = j == NY - 1 ? F[O_BT + i] : F[O_BV + kt];
+  float ad = F[O_BU + kl] + F[O_BU + kr] + F[O_BV + kb] + bt;
+  F[O_AD + c] = ad;
+  F[O_AX + c] = i < NX - 1 ? -F[O_BU + kr] : 0.0;
+  F[O_AY + c] = j < NY - 1 ? -F[O_BV + kt] : 0.0;
+  float div = F[O_U + kr] - F[O_U + kl] + F[O_V + kt] - F[O_V + kb];
+  float sc = HH / dt;
+  F[O_RHS + c] = -sc * div + F[O_BU + kr] * F[O_CU + kr] - F[O_BU + kl] * F[O_CU + kl]
+               + (j < NY - 1 ? F[O_BV + kt] * F[O_CV + kt] : 0.0) - F[O_BV + kb] * F[O_CV + kb];
+  F[O_DIR0 + c] = j == NY - 1 ? F[O_BT + i] : 0.0;
+  F[O_ID0 + c] = omega / ad;
+}
+#endif
+
+#ifdef K_PCGINIT
+// r = b - A p (warm start), partial max |r| and max |b|
+void main() {
+  if (HALTED) return;
+  int c = GID; float rr = 0.0, bb = 0.0;
+  if (c < NC) {
+    int i = c % NX, j = c / NX;
+    float b = F[O_RHS + c];
+    float r = b - applyAL(O_AD, O_AX, O_AY, O_P, NX, NY, i, j);
+    F[O_R + c] = r; rr = abs(r); bb = abs(b);
+  }
+  rr = groupMaxF(rr); bb = groupMaxF(bb);
+  if (LID == 0) { F[O_PR + GRP] = rr; F[O_PB2 + GRP] = bb; }
+  if (GRP == 0 && LID == 0) { S[S_DONE] = 0.0; S[S_ITERS] = 0.0; }
+}
+#endif
+
+#ifdef K_MGBUILD
+// coarse level uA from level uA-1: averaged face couplings, Dirichlet part, diagonal
+float cAx(int l, int I, int J) {
+  int fnx = LNX[l - 1], fny = LNY[l - 1], cnx = LNX[l];
+  if (I + 1 >= cnx) return 0.0;
+  float s = 0.0; int n = 0;
+  for (int j = 2 * J; j <= 2 * J + 1 && j < fny; j++) { s += F[LAX[l - 1] + 2 * I + 1 + j * fnx]; n++; }
+  return s / float(n);
+}
+float cAy(int l, int I, int J) {
+  int fnx = LNX[l - 1], cny = LNY[l];
+  if (J + 1 >= cny) return 0.0;
+  float s = 0.0; int n = 0;
+  for (int i = 2 * I; i <= 2 * I + 1 && i < fnx; i++) { s += F[LAY[l - 1] + i + (2 * J + 1) * fnx]; n++; }
+  return s / float(n);
+}
+void main() {
+  if (HALTED) return;
+  int l = uA; int cnx = LNX[l], cny = LNY[l];
+  int c = GID; if (c >= cnx * cny) return;
+  int I = c % cnx, J = c / cnx;
+  int fnx = LNX[l - 1], fny = LNY[l - 1];
+  float ax = cAx(l, I, J), ay = cAy(l, I, J);
+  float sd = 0.0; int ncol = 0;
+  for (int i = 2 * I; i <= 2 * I + 1 && i < fnx; i++) {
+    ncol++;
+    for (int j = 2 * J; j <= 2 * J + 1 && j < fny; j++) sd += F[LDIR[l - 1] + i + j * fnx];
+  }
+  float dir = sd / float(ncol);
+  float s = -ax - ay;
+  if (I > 0) s -= cAx(l, I - 1, J);
+  if (J > 0) s -= cAy(l, I, J - 1);
+  float ad = s + dir; if (ad <= 0.0) ad = 1e-30;
+  F[LAX[l] + c] = ax; F[LAY[l] + c] = ay; F[LDIR[l] + c] = dir; F[LAD[l] + c] = ad; F[LDINV[l] + c] = omega / ad;
+}
+#endif
+
+#ifdef K_SMOOTH0
+// first two Jacobi sweeps from x = 0 at level uA. With uB = 1 (level 0, start
+// of a V-cycle) it first checks PCG convergence: uC = iteration number.
+void main() {
+  if (HALTED) return;
+  if (pcgDone()) return;
+  int l = uA;
+  if (uB == 1) {
+    float rn = maxPartials(O_PR, NGC);
+    if (rn <= tol) { if (GRP == 0 && LID == 0) { S[S_DONE] = 1.0; S[S_ITERS] = double(uC); S[S_RN] = double(rn); } return; }
+    if (GRP == 0 && LID == 0) { S[S_RN] = double(rn); S[S_ITERS] = double(uC); }
+  }
+  int nx = LNX[l], ny = LNY[l]; int c = GID; if (c >= nx * ny) return;
+  int i = c % nx, j = c / nx;
+  int ad = LAD[l], ax = LAX[l], ay = LAY[l], iD = LDINV[l], b = LB[l];
+  float x0 = F[iD + c] * F[b + c];
+  float s = F[ad + c] * x0;
+  if (i + 1 < nx) s += F[ax + c] * F[iD + c + 1] * F[b + c + 1];
+  if (i > 0) s += F[ax + c - 1] * F[iD + c - 1] * F[b + c - 1];
+  if (j + 1 < ny) s += F[ay + c] * F[iD + c + nx] * F[b + c + nx];
+  if (j > 0) s += F[ay + c - nx] * F[iD + c - nx] * F[b + c - nx];
+  F[LX[l] + c] = x0 + F[iD + c] * (F[b + c] - s);
+}
+#endif
+
+#ifdef K_JAC
+// Jacobi sweep at level uA: uB = 0: x -> x2, 1: x2 -> x. uC = 1: partial dot(x_new, b)
+void main() {
+  if (HALTED) return;
+  if (pcgDone()) return;
+  int l = uA; int nx = LNX[l], ny = LNY[l]; int c = GID;
+  int src = uB == 0 ? LX[l] : LX2[l], dst = uB == 0 ? LX2[l] : LX[l];
+  float dotv = 0.0;
+  if (c < nx * ny) {
+    int i = c % nx, j = c / nx;
+    float xn = F[src + c] + F[LDINV[l] + c] * (F[LB[l] + c] - applyAL(LAD[l], LAX[l], LAY[l], src, nx, ny, i, j));
+    F[dst + c] = xn;
+    dotv = xn * F[LB[l] + c];
+  }
+  if (uC == 1) { float d = groupSumF(dotv); if (LID == 0) F[O_PZR + GRP] = d; }
+}
+#endif
+
+#ifdef K_RESID
+// residual r = b - A x at level uA (x at parity uB)
+void main() {
+  if (HALTED) return;
+  if (pcgDone()) return;
+  int l = uA; int nx = LNX[l], ny = LNY[l]; int c = GID; if (c >= nx * ny) return;
+  int xo = uB == 0 ? LX[l] : LX2[l];
+  F[LRES[l] + c] = F[LB[l] + c] - applyAL(LAD[l], LAX[l], LAY[l], xo, nx, ny, c % nx, c / nx);
+}
+#endif
+
+#ifdef K_RESTRICT
+// b(level uA) = P^T r(level uA-1)
+void main() {
+  if (HALTED) return;
+  if (pcgDone()) return;
+  int l = uA; int cnx = LNX[l], cny = LNY[l];
+  int c = GID; if (c >= cnx * cny) return;
+  int I = c % cnx, J = c / cnx;
+  int f = l - 1; int fnx = LNX[f], fny = LNY[f];
+  int ro = LRES[f];
+  float s = 0.0;
+  for (int j = max(2 * J - 1, 0); j <= min(2 * J + 2, fny - 1); j++) {
+    float wy = mgW(j, J, cny); if (wy == 0.0) continue;
+    float sx = 0.0;
+    for (int i = max(2 * I - 1, 0); i <= min(2 * I + 2, fnx - 1); i++) sx += mgW(i, I, cnx) * F[ro + i + j * fnx];
+    s += wy * sx;
+  }
+  F[LB[l] + c] = s;
+}
+#endif
+
+#ifdef K_COARSE
+// coarsest level uA: 2*coarseSweeps Jacobi sweeps from zero, one work group
+shared float cx[256];
+void main() {
+  if (HALTED) return;
+  if (pcgDone()) return;
+  int l = uA; int nx = LNX[l], ny = LNY[l], n = nx * ny; int c = LID;
+  bool on = c < n;
+  int i = on ? c % nx : 0, j = on ? c / nx : 0;
+  float b = on ? F[LB[l] + c] : 0.0, iD = on ? F[LDINV[l] + c] : 0.0, ad = on ? F[LAD[l] + c] : 0.0;
+  float axr = on && i + 1 < nx ? F[LAX[l] + c] : 0.0, axl = on && i > 0 ? F[LAX[l] + c - 1] : 0.0;
+  float ayt = on && j + 1 < ny ? F[LAY[l] + c] : 0.0, ayb = on && j > 0 ? F[LAY[l] + c - nx] : 0.0;
+  float x = iD * b;
+  cx[c] = x; barrier();
+  for (int k = 1; k < 2 * coarseSweeps; k++) {
+    float s = ad * x;
+    if (on) {
+      if (i + 1 < nx) s += axr * cx[c + 1];
+      if (i > 0) s += axl * cx[c - 1];
+      if (j + 1 < ny) s += ayt * cx[c + nx];
+      if (j > 0) s += ayb * cx[c - nx];
+    }
+    barrier();
+    x = x + iD * (b - s);
+    cx[c] = x; barrier();
+  }
+  if (on) F[LX[l] + c] = x;
+}
+#endif
+
+
+// ------------------------------------------------------------ tiled smoothing
+// A 16x16 tile plus a halo of NUH (= nu) cells lives in shared memory; nu
+// Jacobi sweeps shrink the valid region by one ring each, so the tile interior
+// gets exactly the values of nu global sweeps from a single dispatch.
+#if defined(K_PRE) || defined(K_POST)
+#define TS 16
+#define RS (TS + 2 * NUH)
+#define RN (RS * RS)
+shared float sb[RN], siD[RN], sAd[RN], sAx[RN], sAy[RN], sx[2 * RN];
+void loadTile(int l, int i0, int j0) {
+  int nx = LNX[l], ny = LNY[l];
+  for (int k = LID; k < RN; k += 256) {
+    int i = i0 + k % RS, j = j0 + k / RS;
+    bool on = i >= 0 && i < nx && j >= 0 && j < ny;
+    int c = i + j * nx;
+    sb[k] = on ? F[LB[l] + c] : 0.0;
+    siD[k] = on ? F[LDINV[l] + c] : 0.0;
+    sAd[k] = on ? F[LAD[l] + c] : 0.0;
+    sAx[k] = on ? F[LAX[l] + c] : 0.0;
+    sAy[k] = on ? F[LAY[l] + c] : 0.0;
+  }
+}
+float tileAx(int base, int k) {
+  float s = sAd[k] * sx[base + k];
+  int li = k % RS, lj = k / RS;
+  if (li + 1 < RS) s += sAx[k] * sx[base + k + 1];
+  if (li > 0) s += sAx[k - 1] * sx[base + k - 1];
+  if (lj + 1 < RS) s += sAy[k] * sx[base + k + RS];
+  if (lj > 0) s += sAy[k - RS] * sx[base + k - RS];
+  return s;
+}
+// `count` sweeps starting from sx[0..RN); returns the base of the result
+int tileSweeps(int count, int firstRing) {
+  int src = 0;
+  for (int s = 0; s < count; s++) {
+    int ring = firstRing + s, dst = RN - src;
+    for (int k = LID; k < RN; k += 256) {
+      int li = k % RS, lj = k / RS;
+      if (li < ring || lj < ring || li >= RS - ring || lj >= RS - ring) continue;
+      sx[dst + k] = sx[src + k] + siD[k] * (sb[k] - tileAx(src, k));
+    }
+    barrier();
+    src = dst;
+  }
+  return src;
+}
+#endif
+
+#ifdef K_PRE
+// pre-smoothing at level uA from x = 0 (nu sweeps), residual; with uB = 1
+// (level 0) it first checks PCG convergence (uC = iteration number)
+void main() {
+  if (HALTED) return;
+  if (pcgDone()) return;
+  int l = uA;
+  if (uB == 1) {
+    float rn = maxPartials(O_PR, NGC);
+    if (rn <= tol) { if (GRP == 0 && LID == 0) { S[S_DONE] = 1.0; S[S_ITERS] = double(uC); S[S_RN] = double(rn); } return; }
+    if (GRP == 0 && LID == 0) { S[S_RN] = double(rn); S[S_ITERS] = double(uC); }
+  }
+  int nx = LNX[l], ny = LNY[l], tilesX = (nx + TS - 1) / TS;
+  int i0 = (GRP % tilesX) * TS - NUH, j0 = (GRP / tilesX) * TS - NUH;
+  loadTile(l, i0, j0);
+  barrier();
+  for (int k = LID; k < RN; k += 256) sx[k] = siD[k] * sb[k];
+  barrier();
+  int base = tileSweeps(nu - 1, 1);
+  for (int k = LID; k < TS * TS; k += 256) {
+    int li = NUH + k % TS, lj = NUH + k / TS, i = i0 + li, j = j0 + lj;
+    if (i >= nx || j >= ny) continue;
+    int kk = li + lj * RS, c = i + j * nx;
+    F[LX[l] + c] = sx[base + kk];
+    F[LRES[l] + c] = sb[kk] - tileAx(base, kk);
+  }
+}
+#endif
+
+#ifdef K_POST
+// x(level uA) += P x(level uA+1), then nu sweeps; result in LX2. uC = 1:
+// partial dot(x, b) per tile (level 0, for the PCG)
+void main() {
+  if (HALTED) return;
+  if (pcgDone()) return;
+  int l = uA;
+  int nx = LNX[l], ny = LNY[l], tilesX = (nx + TS - 1) / TS;
+  int i0 = (GRP % tilesX) * TS - NUH, j0 = (GRP / tilesX) * TS - NUH;
+  loadTile(l, i0, j0);
+  int cnx = LNX[l + 1], cny = LNY[l + 1];
+  int xc = (l + 1 == TAIL) ? LX[l + 1] : LX2[l + 1];
+  for (int k = LID; k < RN; k += 256) {
+    int i = i0 + k % RS, j = j0 + k / RS;
+    float y = 0.0;
+    if (i >= 0 && i < nx && j >= 0 && j < ny) {
+      int oI = i >> 1, nI = (i & 1) != 0 ? oI + 1 : oI - 1; if (nI < 0 || nI >= cnx) nI = oI;
+      int oJ = j >> 1, nJ = (j & 1) != 0 ? oJ + 1 : oJ - 1; if (nJ < 0 || nJ >= cny) nJ = oJ;
+      y = F[LX[l] + i + j * nx] + 0.5625 * F[xc + oI + oJ * cnx] + 0.1875 * (F[xc + nI + oJ * cnx] + F[xc + oI + nJ * cnx]) + 0.0625 * F[xc + nI + nJ * cnx];
+    }
+    sx[k] = y;
+  }
+  barrier();
+  int base = tileSweeps(nu, 1);
+  float d = 0.0;
+  for (int k = LID; k < TS * TS; k += 256) {
+    int li = NUH + k % TS, lj = NUH + k / TS, i = i0 + li, j = j0 + lj;
+    if (i >= nx || j >= ny) continue;
+    int kk = li + lj * RS;
+    float x = sx[base + kk];
+    F[LX2[l] + i + j * nx] = x;
+    d += x * sb[kk];
+  }
+  if (uC == 1) { d = groupSumF(d); if (LID == 0) F[O_PZR + GRP] = d; }
+}
+#endif
+
+#ifdef K_TAIL
+// the whole V-cycle below (and including) level TAIL in one work group of
+// 1024 threads; vectors in shared memory, coefficients from the buffer
+shared float tx[TAILN], tx2[TAILN], tb[TAILN], tr[TAILN];
+float tAx(int l, int o, int c, bool second) {
+  int nx = LNX[l], ny = LNY[l], i = c % nx, j = c / nx;
+  float x0 = second ? tx2[o + c] : tx[o + c];
+  float s = F[LAD[l] + c] * x0;
+  if (i + 1 < nx) s += F[LAX[l] + c] * (second ? tx2[o + c + 1] : tx[o + c + 1]);
+  if (i > 0) s += F[LAX[l] + c - 1] * (second ? tx2[o + c - 1] : tx[o + c - 1]);
+  if (j + 1 < ny) s += F[LAY[l] + c] * (second ? tx2[o + c + nx] : tx[o + c + nx]);
+  if (j > 0) s += F[LAY[l] + c - nx] * (second ? tx2[o + c - nx] : tx[o + c - nx]);
+  return s;
+}
+// `count` Jacobi sweeps on level l (n <= LSIZE: one cell per thread, its
+// coefficients in registers, ping-pong between tx and tx2), result in tx
+void tSweeps(int l, int count) {
+  int nx = LNX[l], ny = LNY[l], n = nx * ny, o = TOFF[l], c = LID;
+  bool on = c < n;
+  int i = on ? c % nx : 0, j = on ? c / nx : 0;
+  float ad = 0.0, axr = 0.0, axl = 0.0, ayt = 0.0, ayb = 0.0, id = 0.0, b = 0.0, x = 0.0;
+  if (on) {
+    ad = F[LAD[l] + c]; id = F[LDINV[l] + c]; b = tb[o + c]; x = tx[o + c];
+    if (i + 1 < nx) axr = F[LAX[l] + c];
+    if (i > 0) axl = F[LAX[l] + c - 1];
+    if (j + 1 < ny) ayt = F[LAY[l] + c];
+    if (j > 0) ayb = F[LAY[l] + c - nx];
+  }
+  for (int s = 0; s < count; s++) {
+    bool fromA = (s & 1) == 0;
+    if (on) {
+      float a = ad * x;
+      if (fromA) {
+        if (i + 1 < nx) a += axr * tx[o + c + 1]; if (i > 0) a += axl * tx[o + c - 1];
+        if (j + 1 < ny) a += ayt * tx[o + c + nx]; if (j > 0) a += ayb * tx[o + c - nx];
+      } else {
+        if (i + 1 < nx) a += axr * tx2[o + c + 1]; if (i > 0) a += axl * tx2[o + c - 1];
+        if (j + 1 < ny) a += ayt * tx2[o + c + nx]; if (j > 0) a += ayb * tx2[o + c - nx];
+      }
+      x = x + id * (b - a);
+      if (fromA) tx2[o + c] = x; else tx[o + c] = x;
+    }
+    barrier();
+  }
+  if ((count & 1) == 1) { if (on) tx[o + c] = x; barrier(); }
+}void main() {
+  if (HALTED) return;
+  if (pcgDone()) return;
+  { int n = LNX[TAIL] * LNY[TAIL]; for (int c = LID; c < n; c += LSIZE) tb[TOFF[TAIL] + c] = F[LB[TAIL] + c]; }
+  barrier();
+  for (int l = TAIL; l < NLEV; l++) {
+    int n = LNX[l] * LNY[l], o = TOFF[l];
+    for (int c = LID; c < n; c += LSIZE) tx[o + c] = F[LDINV[l] + c] * tb[o + c];
+    barrier();
+    if (l == NLEV - 1) { tSweeps(l, 2 * coarseSweeps - 1); break; }
+    tSweeps(l, nu - 1);
+    for (int c = LID; c < n; c += LSIZE) tr[o + c] = tb[o + c] - tAx(l, o, c, false);
+    barrier();
+    int cnx = LNX[l + 1], cny = LNY[l + 1], fnx = LNX[l], fny = LNY[l], oc = TOFF[l + 1];
+    for (int c = LID; c < cnx * cny; c += LSIZE) {
+      int I = c % cnx, J = c / cnx; float s = 0.0;
+      for (int j = max(2 * J - 1, 0); j <= min(2 * J + 2, fny - 1); j++) {
+        float wy = mgW(j, J, cny); if (wy == 0.0) continue;
+        float sxx = 0.0;
+        for (int i = max(2 * I - 1, 0); i <= min(2 * I + 2, fnx - 1); i++) sxx += mgW(i, I, cnx) * tr[o + i + j * fnx];
+        s += wy * sxx;
+      }
+      tb[oc + c] = s;
+    }
+    barrier();
+  }
+  for (int l = NLEV - 2; l >= TAIL; l--) {
+    int nx = LNX[l], ny = LNY[l], o = TOFF[l], cnx = LNX[l + 1], cny = LNY[l + 1], oc = TOFF[l + 1];
+    for (int c = LID; c < nx * ny; c += LSIZE) {
+      int i = c % nx, j = c / nx;
+      int oI = i >> 1, nI = (i & 1) != 0 ? oI + 1 : oI - 1; if (nI < 0 || nI >= cnx) nI = oI;
+      int oJ = j >> 1, nJ = (j & 1) != 0 ? oJ + 1 : oJ - 1; if (nJ < 0 || nJ >= cny) nJ = oJ;
+      tx[o + c] += 0.5625 * tx[oc + oI + oJ * cnx] + 0.1875 * (tx[oc + nI + oJ * cnx] + tx[oc + oI + nJ * cnx]) + 0.0625 * tx[oc + nI + nJ * cnx];
+    }
+    barrier();
+    tSweeps(l, nu);
+  }
+  { int n = LNX[TAIL] * LNY[TAIL]; for (int c = LID; c < n; c += LSIZE) F[LX[TAIL] + c] = tx[TOFF[TAIL] + c]; }
+}
+#endif
+#ifdef K_PROLONG
+// x(level uA) += P x(level uA+1), fused with one Jacobi sweep: reads fine x
+// at parity uB, writes the other buffer. uC = 1: partial dot(x_new, b)
+float yAt(int l, int xo, int i, int j) {
+  int cnx = LNX[l + 1], cny = LNY[l + 1];
+  int oI = i >> 1, nI = (i & 1) != 0 ? oI + 1 : oI - 1; if (nI < 0 || nI >= cnx) nI = oI;
+  int oJ = j >> 1, nJ = (j & 1) != 0 ? oJ + 1 : oJ - 1; if (nJ < 0 || nJ >= cny) nJ = oJ;
+  int xc = LX[l + 1];
+  float pv = 0.5625 * F[xc + oI + oJ * cnx] + 0.1875 * (F[xc + nI + oJ * cnx] + F[xc + oI + nJ * cnx]) + 0.0625 * F[xc + nI + nJ * cnx];
+  return F[xo + i + j * LNX[l]] + pv;
+}
+void main() {
+  if (HALTED) return;
+  if (pcgDone()) return;
+  int l = uA; int nx = LNX[l], ny = LNY[l]; int c = GID;
+  int src = uB == 0 ? LX[l] : LX2[l], dst = uB == 0 ? LX2[l] : LX[l];
+  float dotv = 0.0;
+  if (c < nx * ny) {
+    int i = c % nx, j = c / nx;
+    int ad = LAD[l], ax = LAX[l], ay = LAY[l];
+    float y = yAt(l, src, i, j);
+    float s = F[ad + c] * y;
+    if (i + 1 < nx) s += F[ax + c] * yAt(l, src, i + 1, j);
+    if (i > 0) s += F[ax + c - 1] * yAt(l, src, i - 1, j);
+    if (j + 1 < ny) s += F[ay + c] * yAt(l, src, i, j + 1);
+    if (j > 0) s += F[ay + c - nx] * yAt(l, src, i, j - 1);
+    float xn = y + F[LDINV[l] + c] * (F[LB[l] + c] - s);
+    F[dst + c] = xn;
+    dotv = xn * F[LB[l] + c];
+  }
+  if (uC == 1) { float d = groupSumF(dotv); if (LID == 0) F[O_PZR + GRP] = d; }
+}
+#endif
+
+#ifdef K_PCGS
+// sigma_k = z.r; s = z (k = 0) or s = z + (sigma_k / sigma_{k-1}) s
+void main() {
+  if (HALTED) return;
+  if (pcgDone()) return;
+  int k = uA;
+  double sn = sumPartials(O_PZR, NT0);
+  int c = GID;
+  if (k == 0) { if (c < NC) F[O_S + c] = F[O_Z2 + c]; }
+  else {
+    double beta = sn / S[S_SIG + ((k - 1) & 1)];
+    if (c < NC) F[O_S + c] = F[O_Z2 + c] + float(beta) * F[O_S + c];
+  }
+  if (GRP == 0 && LID == 0) S[S_SIG + (k & 1)] = sn;
+}
+#endif
+
+#ifdef K_PCGAQ
+// q = A s, partial s.q
+void main() {
+  if (HALTED) return;
+  if (pcgDone()) return;
+  int c = GID; float d = 0.0;
+  if (c < NC) {
+    int i = c % NX, j = c / NX;
+    float q = applyAL(O_AD, O_AX, O_AY, O_S, NX, NY, i, j);
+    F[O_Q + c] = q; d = q * F[O_S + c];
+  }
+  d = groupSumF(d);
+  if (LID == 0) F[O_PSQ + GRP] = d;
+}
+#endif
+
+#ifdef K_PCGUPD
+// alpha = sigma / s.q; p += alpha s; r -= alpha q; partial max |r|
+void main() {
+  if (HALTED) return;
+  if (pcgDone()) return;
+  int k = uA;
+  double sq = sumPartials(O_PSQ, NGC);
+  float alpha = float(S[S_SIG + ((k - 1) & 1)] / sq);
+  int c = GID; float rr = 0.0;
+  if (c < NC) {
+    F[O_P + c] += alpha * F[O_S + c];
+    float r = F[O_R + c] - alpha * F[O_Q + c];
+    F[O_R + c] = r; rr = abs(r);
+  }
+  rr = groupMaxF(rr);
+  if (LID == 0) F[O_PR + GRP] = rr;
+}
+#endif
+
+#ifdef K_PROJECT
+void main() {
+  if (HALTED) return;
+  int k = GID; float k0 = dt / HH;
+  if (k == 0) { // per-chunk pressure-solver bookkeeping
+    bool conv = S[S_DONE] > 0.5;
+    double it = conv ? S[S_ITERS] : double(pcgIssued);
+    S[S_ITMAX] = max(S[S_ITMAX], it); S[S_ITSUM] += it; S[S_NSTEP] += 1.0;
+    if (!conv) S[S_UNCONV] += 1.0;
+  }
+  if (k < NU) {
+    int i = k % (NX + 1), j = k / (NX + 1);
+    if (i == 0 || i == NX) { F[O_U + k] = 0.0; return; }
+    int c = i + j * NX;
+    F[O_U + k] -= k0 * F[O_BU + k] * (F[O_P + c] - F[O_P + c - 1] + F[O_CU + k]);
+  } else if (k < NU + NV) {
+    k -= NU; int i = k % NX, j = k / NX;
+    if (j == 0) { F[O_V + k] = 0.0; return; }
+    if (j == NY) { F[O_V + k] -= k0 * F[O_BT + i] * (0.0 - F[O_P + i + (NY - 1) * NX]); return; }
+    F[O_V + k] -= k0 * F[O_BV + k] * (F[O_P + k] - F[O_P + k - NX] + F[O_CV + k]);
+  }
+}
+#endif
+
+#ifdef K_UMAX
+// partial max speed over liquid cells
+void main() {
+  if (HALTED) return;
+  int c = GID; float m = 0.0;
+  if (c < NC && F[O_PHI + c] <= 0.0) {
+    int i = c % NX, j = c / NX;
+    m = max(max(abs(F[O_U + i + j * (NX + 1)]), abs(F[O_U + i + 1 + j * (NX + 1)])), max(abs(F[O_V + c]), abs(F[O_V + c + NX])));
+  }
+  m = groupMaxF(m);
+  if (LID == 0) F[O_PUL + GRP] = m;
+}
+#endif
+
+#ifdef K_AIRCAP
+// cap air-air face speeds at 4x the liquid speed (uB = 1), partial max |u| of all faces
+void main() {
+  if (HALTED) return;
+  float ul = maxPartials(O_PUL, NGC);
+  float cap = max(4.0 * ul, 1.0);
+  int k = GID; float m = 0.0;
+  if (k < NU) {
+    float u = F[O_U + k];
+    if (uB == 1 && abs(u) > cap) {
+      int i = k % (NX + 1), j = k / (NX + 1);
+      if (i > 0 && i < NX && F[O_PHI + i - 1 + j * NX] > 0.0 && F[O_PHI + i + j * NX] > 0.0) { u = sign(u) * cap; F[O_U + k] = u; atomicAdd(IC[0], 1); }
+    }
+    m = abs(u);
+  } else if (k < NU + NV) {
+    int kk = k - NU; float v = F[O_V + kk];
+    if (uB == 1 && abs(v) > cap) {
+      int i = kk % NX, j = kk / NX;
+      if (j > 0 && F[O_PHI + kk - NX] > 0.0 && (j == NY || F[O_PHI + kk] > 0.0)) { v = sign(v) * cap; F[O_V + kk] = v; atomicAdd(IC[0], 1); }
+    }
+    m = abs(v);
+  }
+  m = groupMaxF(m);
+  if (LID == 0) F[O_PUA + GRP] = m;
+  if (GRP == 0 && LID == 0) S[S_UMAXL] = double(ul);
+}
+#endif

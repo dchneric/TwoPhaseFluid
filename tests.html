@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Two-phase solver validation</title>
+<style>body{font:13px/1.5 ui-monospace,Consolas,monospace;background:#111;color:#ddd;padding:16px}h1{font-size:16px}</style>
+</head><body>
+<h1>Two-phase Navier–Stokes solver — validation tests</h1>
+<pre id="out"></pre>
+<script>document.write('<script src="solver.js?' + Date.now() + '"><\/script>');</script>
+<script>
+// All tests run inside a Web Worker so that timings are not affected by
+// main-thread timer throttling.
+function testSuite(lib, log, which) {
+  function makeSim(nx, ny, liquid) { return new lib.TwoPhaseSolver({ nx, ny, W: 0.6, liquid: liquid || 'water' }); }
+  function setPhi(S, f) { for (let j = 0; j < S.ny; j++) for (let i = 0; i < S.nx; i++) S.phi[i + j * S.nx] = f((i + .5) * S.h, (j + .5) * S.h); S.reinitialize(40); S.volTarget = S.liquidVolume().A; }
+  let lastLog = performance.now();
+  function run(S, T, cb) {
+    while (S.t < T - 1e-12) {
+      const dt = Math.min(S.stableDt(), T - S.t); S.step(dt); if (cb) cb(S);
+      if (performance.now() - lastLog > 3000) { lastLog = performance.now(); log(`  … ${S.nx}x${S.ny} t=${S.t.toFixed(4)}/${T.toFixed(3)} dt=${(dt * 1e3).toFixed(3)} ms steps=${S.stats.steps} pcg=${S.stats.pcgIters} umax=${S.stats.umax.toFixed(2)}`); }
+    }
+  }
+  const R = {};
+
+  function hydro() {
+    const S = makeSim(96, 60); const d = 0.15;
+    setPhi(S, (x, y) => y - d);
+    const t0 = performance.now(); run(S, 1.0);
+    const um = S.maxVelocity(), pb = S.p[Math.floor(S.nx / 2)];
+    const exact = S.rhoL * 9.81 * (d - 0.5 * S.h) + S.rhoG * 9.81 * (S.H - d);
+    log(`[hydrostatic] 96x60, 1 s at rest: max |u| = ${um.toExponential(2)} m/s, p(bottom) = ${pb.toFixed(2)} Pa vs exact ${exact.toFixed(2)} Pa (err ${(100 * (pb - exact) / exact).toFixed(3)} %), ${((performance.now() - t0) / S.stats.steps).toFixed(2)} ms/step`);
+  }
+  function laplace(nx, ny) {
+    const S = makeSim(nx, ny); S.g = 0; S.gy = 0; const r = 0.05, cx = 0.3, cy = 0.1875;
+    setPhi(S, (x, y) => Math.hypot(x - cx, y - cy) - r);
+    run(S, 0.5);
+    const ci = Math.floor(cx / S.h), cj = Math.floor(cy / S.h);
+    const dp = S.p[ci + cj * S.nx] - S.p[2 + 2 * S.nx], exact = S.sigma / r;
+    log(`[Laplace ${nx}x${ny}] static drop R=5 cm, g=0, t=0.5 s: Δp = ${dp.toFixed(4)} Pa vs σ/R = ${exact.toFixed(4)} Pa (err ${(100 * (dp - exact) / exact).toFixed(2)} %), spurious |u|max = ${S.maxVelocity().toExponential(2)} m/s`);
+  }
+  function wave(nx, ny) {
+    const S = makeSim(nx, ny); const d = 0.15, a = 0.004, k = Math.PI / S.W;
+    setPhi(S, (x, y) => y - (d + a * Math.cos(k * x)));
+    const Tth = 2 * Math.PI / Math.sqrt((S.g * k + S.sigma * k ** 3 / S.rhoL) * Math.tanh(k * d));
+    const eta = () => { for (let j = 0; j < S.ny - 1; j++) { const a0 = S.phi[j * S.nx], a1 = S.phi[(j + 1) * S.nx]; if (a0 < 0 && a1 >= 0) return (j + 0.5 + a0 / (a0 - a1)) * S.h - d; } return NaN; };
+    const ts = [], es = [];
+    const t0 = performance.now();
+    run(S, 3.3 * Tth, () => { ts.push(S.t); es.push(eta()); });
+    const zc = [];
+    for (let n = 1; n < es.length; n++) if (es[n - 1] > 0 !== es[n] > 0) zc.push(ts[n - 1] + (ts[n] - ts[n - 1]) * es[n - 1] / (es[n - 1] - es[n]));
+    const Tsim = 2 * (zc[zc.length - 1] - zc[0]) / (zc.length - 1);
+    let peak = 0; for (let n = Math.floor(es.length * 0.75); n < es.length; n++) peak = Math.max(peak, Math.abs(es[n]));
+    log(`[wave ${nx}x${ny}] standing wave, depth 15 cm, a=4 mm: period ${Tsim.toFixed(4)} s vs linear theory ${Tth.toFixed(4)} s (err ${(100 * (Tsim - Tth) / Tth).toFixed(2)} %), amplitude after 3.3 periods ${(peak * 1000).toFixed(2)} mm; ${((performance.now() - t0) / S.stats.steps).toFixed(2)} ms/step`);
+  }
+  function dam(nx, ny) {
+    const S = makeSim(nx, ny); const a = 0.15;
+    setPhi(S, (x, y) => { const dx = x - a, dy = y - 2 * a; return dx > 0 && dy > 0 ? Math.hypot(dx, dy) : Math.max(dx, dy); });
+    const rows = []; let nextT = 0.5, its = 0;
+    const t0 = performance.now();
+    run(S, 0.36, () => { its += S.stats.pcgIters; const T = S.t * Math.sqrt(2 * 9.81 / a); if (T >= nextT) { rows.push(`${T.toFixed(2)}:${(S.frontPosition() / a).toFixed(2)}`); nextT += 0.5; } });
+    const wall = performance.now() - t0;
+    log(`[dam ${nx}x${ny}] n²=2, a=15 cm — front Z=x/a at T=t·√(2g/a): ${rows.join('  ')}`);
+    log(`             ${S.stats.steps} steps, ${(wall / S.stats.steps).toFixed(1)} ms/step, mean dt ${(S.t / S.stats.steps * 1000).toFixed(2)} ms, mean PCG iters ${(its / S.stats.steps).toFixed(1)}, max div ${S.maxDivergence().toExponential(1)} 1/s`);
+  }
+  function profile(nx, ny) {
+    const S = makeSim(nx, ny); const a = 0.15;
+    setPhi(S, (x, y) => { const dx = x - a, dy = y - 2 * a; return dx > 0 && dy > 0 ? Math.hypot(dx, dy) : Math.max(dx, dy); });
+    run(S, 0.15);
+    const parts = { advect: 0, reinit: 0, curv: 0, visc: 0, build: 0, pcg: 0 };
+    const T = (k, f) => { const t = performance.now(); f(); parts[k] += performance.now() - t; };
+    const n = 20; let its = 0;
+    for (let s = 0; s < n; s++) {
+      const dt = S.stableDt(); S._dt = dt;
+      S.u0.set(S.u); S.v0.set(S.v);
+      T('advect', () => { S.advect(S.phi, 0, S.phiN, dt); S.phi.set(S.phiN); S.advect(S.u0, 1, S.u, dt); S.advect(S.v0, 2, S.v, dt); S.enforceWalls(); });
+      T('reinit', () => { S.reinitialize(S.reinitIters); S.correctVolume(); });
+      T('curv', () => S.computeCurvature());
+      T('visc', () => { S.applyViscosity(dt); S.applyBodyForces(dt); S.enforceWalls(); });
+      T('build', () => S.buildPressureSystem(dt));
+      T('pcg', () => S.solvePressure());
+      its += S.stats.pcgIters;
+      S.project(dt);
+    }
+    log(`[profile ${nx}x${ny}] ms/step: ` + Object.entries(parts).map(([k, v]) => `${k} ${(v / n).toFixed(2)}`).join(', ') + `; mean PCG iters ${(its / n).toFixed(1)}`);
+  }
+
+  function scenes() { // robustness: every scenario for 2.5 s of simulated time at 128x80
+    for (const key of Object.keys(lib.SCENES)) {
+      const R = new lib.Runner({ nx: 128, ny: 80, scene: key });
+      const S = R.sim; let umax = 0, steps = 0, vol0 = S.volTarget; const t0 = performance.now();
+      R.speedCap = 1e9;
+      while (S.t < 2.5) {
+        R.updateGravity(); const dt = Math.min(S.stableDt(), 2.5 - S.t + 1e-9); S.step(dt);
+        R.sloshPhase += R.naturalFrequency() * R.sloshRatio * dt;
+        umax = Math.max(umax, S.stats.umax); steps++;
+        if (performance.now() - lastLog > 4000) { lastLog = performance.now(); log(`  … ${key} t=${S.t.toFixed(3)} dt=${(dt * 1e3).toFixed(3)} ms uliq=${S.stats.umax.toFixed(2)} uall=${S.maxVelocity().toFixed(2)} pcg=${S.stats.pcgIters} capped=${S.stats.airCapped}`); }
+        if (!isFinite(S.stats.umax) || S.stats.umax > 50) { log(`[scene ${key}] UNSTABLE at t=${S.t}`); break; }
+      }
+      log(`[scene ${key}] 2.5 s: ${steps} steps, ${((performance.now() - t0) / steps).toFixed(1)} ms/step, peak liquid speed ${umax.toFixed(2)} m/s, liquid volume change ${(100 * (S.liquidVolume().A - vol0) / vol0).toFixed(3)} % (target change from top outflow ${(100 * (S.volTarget - vol0) / vol0).toFixed(3)} %)`);
+    }
+  }
+  const tests = { scenes, hydro, laplace: () => { laplace(96, 60); laplace(192, 120); }, wave: () => { wave(96, 60); wave(192, 120); }, dam: () => dam(192, 120), profile: () => { profile(128, 80); profile(192, 120); } };
+  for (const k of which) tests[k]();
+  log('DONE');
+}
+
+const out = document.getElementById('out');
+window.lines = [];
+const which = (new URLSearchParams(location.search).get('t') || 'hydro,laplace,wave,dam').split(',');
+const src = `${createTwoPhaseLib.toString()}\nconst lib = createTwoPhaseLib();\n(${testSuite.toString()})(lib, (s) => postMessage(s), ${JSON.stringify(which)});`;
+const w = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+w.onmessage = (e) => { window.lines.push(e.data); out.textContent += e.data + '\n'; if (e.data === 'DONE') window.done = true; };
+w.onerror = (e) => { out.textContent += 'ERROR ' + e.message + '\n'; window.done = true; };
+</script>
+</body></html>

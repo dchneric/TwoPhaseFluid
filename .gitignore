@@ -1,0 +1,13 @@
+# build outputs, test logs and screenshots (rebuild with native\build.bat)
+native/build/
+*.obj
+*.pdb
+*.ilk
+*.exe
+*.res
+*.log
+*.png
+
+# local tool settings
+.claude/
+.vs/

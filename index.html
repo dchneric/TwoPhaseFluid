@@ -1,0 +1,816 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Two-Phase Flow Tank — Navier–Stokes</title>
+<meta name="claude:search" content="Interactive two-phase fluid simulation of water and air in a glass tank, solving the incompressible Navier–Stokes equations with a sharp level-set interface and surface tension. Choose dam break, drop impact, rising bubbles or sloshing, stir the liquid, shake or tilt the tank, and view a ray-traced render or vorticity, speed and pressure fields. A CFD sandbox in the style of a lab wave tank.">
+
+<style>
+  :root { --panel: rgba(18, 20, 24, 0.82); --line: rgba(255,255,255,0.09); --text: #e6e8eb; --mute: #9aa1aa; --accent: #5fb4ff; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #0b0c0e; color: var(--text); font: 13px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
+  #gl { position: fixed; inset: 0; width: 100%; height: 100%; display: block; cursor: crosshair; }
+  #panel { position: fixed; top: 12px; right: 12px; width: 292px; max-height: calc(100% - 92px); overflow-y: auto; background: var(--panel); backdrop-filter: blur(10px); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  #panel h1 { font-size: 14px; margin: 0 0 2px; font-weight: 600; letter-spacing: .2px; }
+  #panel .sub { color: var(--mute); font-size: 11.5px; margin-bottom: 10px; }
+  .sec { border-top: 1px solid var(--line); padding-top: 9px; margin-top: 9px; }
+  .sec > .t { font-size: 11px; text-transform: uppercase; letter-spacing: .8px; color: var(--mute); margin-bottom: 6px; }
+  .row { display: flex; align-items: center; gap: 8px; margin: 5px 0; }
+  .row label { flex: 0 0 92px; color: #c9ced5; }
+  .row .val { flex: 0 0 54px; text-align: right; color: var(--mute); font-variant-numeric: tabular-nums; font-size: 12px; }
+  select, button { background: #23262c; color: var(--text); border: 1px solid #343842; border-radius: 6px; padding: 5px 8px; font: inherit; }
+  select { flex: 1; min-width: 0; }
+  button { cursor: pointer; } button:hover { background: #2c3038; } button.primary { background: #1f4f7a; border-color: #2d6aa1; } button.primary:hover { background: #255d8f; }
+  button.on { background: #1f4f7a; border-color: #2d6aa1; }
+  input[type=range] { flex: 1; min-width: 0; accent-color: var(--accent); }
+  .seg { display: flex; gap: 0; flex: 1; } .seg button { flex: 1; border-radius: 0; padding: 5px 4px; font-size: 12px; } .seg button:first-child { border-radius: 6px 0 0 6px; } .seg button:last-child { border-radius: 0 6px 6px 0; }
+  #stats { font: 11.5px/1.55 ui-monospace, Consolas, monospace; color: #c4c9d0; display: grid; grid-template-columns: auto 1fr; column-gap: 10px; }
+  #stats span:nth-child(odd) { color: var(--mute); }
+  .hint { color: var(--mute); font-size: 11.5px; margin-top: 6px; }
+  #timeline { position: fixed; left: 12px; right: 316px; bottom: 12px; background: var(--panel); backdrop-filter: blur(10px); border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; display: flex; align-items: center; gap: 10px; }
+  #timeline input { flex: 1; }
+  #tlabel { font: 12px ui-monospace, Consolas, monospace; color: #c4c9d0; min-width: 150px; text-align: right; }
+  #legend { position: fixed; left: 16px; top: 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; display: none; font-size: 12px; }
+  #legend .bar { width: 220px; height: 10px; border-radius: 3px; margin: 5px 0 3px; }
+  #legend .ends { display: flex; justify-content: space-between; color: var(--mute); font: 11px ui-monospace, Consolas, monospace; }
+  #msg { position: fixed; left: 50%; top: 40%; transform: translate(-50%, -50%); background: var(--panel); padding: 14px 18px; border-radius: 10px; border: 1px solid var(--line); display: none; max-width: 480px; }
+  #badge { position: fixed; left: 16px; bottom: 70px; font: 12px ui-monospace, Consolas, monospace; color: #c4c9d0; background: rgba(0,0,0,.35); padding: 4px 8px; border-radius: 6px; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+
+<div id="legend"><div id="legTitle"></div><div class="bar" id="legBar"></div><div class="ends"><span id="legMin"></span><span id="legMid"></span><span id="legMax"></span></div></div>
+<div id="badge"></div>
+<div id="msg"></div>
+
+<div id="panel">
+  <h1>Two-phase flow tank</h1>
+  <div class="sub">Incompressible Navier–Stokes, liquid + air, sharp interface with surface tension. 2D section, rendered as a tank of fixed depth.</div>
+
+  <div class="row"><label>Scenario</label><select id="scene"></select></div>
+  <div class="row"><label>Liquid</label><select id="liquid"></select></div>
+  <div class="row"><label>Grid</label><select id="grid">
+    <option value="96x60">96 × 60 (fast)</option>
+    <option value="128x80" selected>128 × 80</option>
+    <option value="192x120">192 × 120</option>
+    <option value="256x160">256 × 160 (slow)</option>
+  </select></div>
+  <div class="row"><button class="primary" id="btnReset" style="flex:1">Restart simulation</button><button id="btnRun" style="flex:0 0 84px">Pause</button></div>
+
+  <div class="sec"><div class="t">Tank motion</div>
+    <div class="row"><label>Tilt</label><input type="range" id="tilt" min="-20" max="20" step="0.5" value="0"><span class="val" id="tiltV">0°</span></div>
+    <div class="row"><label>Shake ampl.</label><input type="range" id="samp" min="0" max="25" step="0.5" value="0"><span class="val" id="sampV">0 mm</span></div>
+    <div class="row"><label>Shake freq.</label><input type="range" id="sfreq" min="0.5" max="1.6" step="0.01" value="1"><span class="val" id="sfreqV"></span></div>
+    <div class="hint">Frequency is relative to the tank's first sloshing mode f₁ (linear theory). Drag in the tank to stir with a paddle; right-drag (or Shift-drag) orbits, wheel zooms.</div>
+  </div>
+
+  <div class="sec"><div class="t">View</div>
+    <div class="row"><div class="seg" id="viewSeg">
+      <button data-v="real" class="on">Realistic</button><button data-v="vort">Vorticity</button><button data-v="speed">Speed</button><button data-v="pres">Pressure</button>
+    </div></div>
+    <div class="row"><label>Dye</label><input type="range" id="dye" min="0" max="1" step="0.01" value="0.35"><span class="val" id="dyeV"></span></div>
+    <div class="row"><label>Render scale</label><input type="range" id="rscale" min="0.4" max="1" step="0.05" value="0.8"><span class="val" id="rscaleV"></span></div>
+  </div>
+
+  <div class="sec"><div class="t">Solver</div>
+    <div id="stats"></div>
+  </div>
+</div>
+
+<div id="timeline">
+  <button id="btnLive" class="on" title="Follow the simulation as it is computed">Live</button>
+  <button id="btnPlay" title="Replay recorded frames in real time">▶ Replay</button>
+  <select id="pspeed" title="Replay speed"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option></select>
+  <input type="range" id="tslider" min="0" max="0" step="1" value="0">
+  <span id="tlabel">t = 0.000 s</span>
+</div>
+
+<script>document.write('<script src="solver.js?' + Date.now() + '"><\/script>');</script>
+<script>
+'use strict';
+// =====================================================================
+//  Simulation host (Web Worker, with main-thread fallback)
+// =====================================================================
+function workerMain() {
+  const lib = createTwoPhaseLib();
+  let runner = null, running = true;
+  onmessage = (e) => {
+    const m = e.data;
+    if (m.type === 'reset') { runner = new lib.Runner(m.opts); runner.gen = m.gen; applyTank(m.tank); }
+    else if (m.type === 'run') { running = m.running; if (runner && !running) runner.pauseClock(); }
+    else if (m.type === 'mouse') { if (runner) runner.sim.mouse = m.mouse; }
+    else if (m.type === 'tank') applyTank(m.tank);
+  };
+  function applyTank(t) { if (runner && t) { runner.tilt = t.tilt; runner.sloshAmp = t.amp; runner.sloshRatio = t.ratio; } }
+  function loop() {
+    if (runner && running) {
+      try {
+        const frames = runner.advance(35, performance.now());
+        for (const f of frames) { f.type = 'frame'; f.gen = runner.gen; postMessage(f, [f.phi.buffer, f.speed.buffer, f.vort.buffer, f.pres.buffer]); }
+      } catch (err) { postMessage({ type: 'error', msg: String(err && err.message || err) }); running = false; }
+      setTimeout(loop, 0);
+    } else setTimeout(loop, 25);
+  }
+  loop();
+}
+
+class SimHost {
+  constructor(onFrame, onError) {
+    this.onFrame = onFrame; this.onError = onError;
+    try {
+      const src = `${createTwoPhaseLib.toString()}\n(${workerMain.toString()})();`;
+      this.worker = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+      this.worker.onmessage = (e) => { if (e.data.type === 'frame') this.onFrame(e.data); else if (e.data.type === 'error') this.onError(e.data.msg); };
+      this.worker.onerror = (e) => this.onError(e.message || 'worker error');
+    } catch (err) {
+      console.warn('Worker unavailable, running on the main thread', err);
+      this.worker = null; this.lib = createTwoPhaseLib(); this.running = true;
+    }
+  }
+  post(m) {
+    if (this.worker) { this.worker.postMessage(m); return; }
+    if (m.type === 'reset') { this.runner = new this.lib.Runner(m.opts); this.runner.gen = m.gen; this.post({ type: 'tank', tank: m.tank }); }
+    else if (m.type === 'run') { this.running = m.running; if (!m.running && this.runner) this.runner.pauseClock(); }
+    else if (m.type === 'mouse') { if (this.runner) this.runner.sim.mouse = m.mouse; }
+    else if (m.type === 'tank' && this.runner) { this.runner.tilt = m.tank.tilt; this.runner.sloshAmp = m.tank.amp; this.runner.sloshRatio = m.tank.ratio; }
+  }
+  tickMainThread() { // fallback only
+    if (this.worker || !this.runner || !this.running) return;
+    try { for (const f of this.runner.advance(12, performance.now())) { f.gen = this.runner.gen; this.onFrame(f); } }
+    catch (err) { this.running = false; this.onError(String(err.message || err)); }
+  }
+}
+
+// =====================================================================
+//  WebGL2 renderer
+// =====================================================================
+const VS = `#version 300 es
+in vec2 aPos; out vec2 vUv;
+void main(){ vUv = aPos*0.5+0.5; gl_Position = vec4(aPos,0.,1.); }`;
+
+// Catmull-Rom upsampling of the level set (and time interpolation between frames)
+const FS_UP = `#version 300 es
+precision highp float; precision highp sampler2D;
+uniform sampler2D uA, uB; uniform float uMix; uniform ivec2 uN; uniform vec2 uHi;
+out vec4 o;
+float f(ivec2 p){ p = clamp(p, ivec2(0), uN-1); return mix(texelFetch(uA,p,0).r, texelFetch(uB,p,0).r, uMix); }
+vec4 cr(float t){ float t2=t*t, t3=t2*t; return vec4(-0.5*t3+t2-0.5*t, 1.5*t3-2.5*t2+1.0, -1.5*t3+2.0*t2+0.5*t, 0.5*t3-0.5*t2); }
+void main(){
+  vec2 g = gl_FragCoord.xy / uHi * vec2(uN) - 0.5;
+  vec2 fl = floor(g); ivec2 i0 = ivec2(fl); vec2 fr = g - fl;
+  vec4 wx = cr(fr.x), wy = cr(fr.y);
+  float s = 0.0;
+  for (int j=0;j<4;j++){ float r = 0.0;
+    for (int i=0;i<4;i++) r += wx[i]*f(i0+ivec2(i-1,j-1));
+    s += wy[j]*r; }
+  o = vec4(s,0.,0.,1.);
+}`;
+
+const FS_RAY = `#version 300 es
+precision highp float; precision highp sampler2D;
+in vec2 vUv; out vec4 outColor;
+uniform sampler2D uPhi; uniform vec2 uPhiTexel;
+uniform vec3 uTank;               // inner W,H,D (m)
+uniform mat3 uTankRot; uniform vec3 uTankPos;
+uniform vec3 uCamPos; uniform mat3 uCam; uniform float uTanFov; uniform vec2 uRes;
+uniform vec3 uAbsorb; uniform float uScatter; uniform vec3 uScatCol; uniform float uIor;
+uniform float uMinStep; uniform float uTime; uniform vec2 uShift;
+
+const vec3 KEY = normalize(vec3(-0.45, 0.85, 0.55));
+const float WALLZ = -0.42;
+const float GLASS = 0.006;
+
+float phiAt(vec2 p){ return texture(uPhi, p / uTank.xy).r; }
+vec3 nrmAt(vec2 p){
+  vec2 e = 1.5 * uPhiTexel * uTank.xy;
+  float dx = phiAt(p+vec2(e.x,0.)) - phiAt(p-vec2(e.x,0.));
+  float dy = phiAt(p+vec2(0.,e.y)) - phiAt(p-vec2(0.,e.y));
+  vec2 g = vec2(dx/e.x, dy/e.y); float l = length(g);
+  return l > 1e-6 ? vec3(g/l, 0.) : vec3(0.,1.,0.);
+}
+vec2 boxT(vec3 ro, vec3 rd, vec3 bmin, vec3 bmax){
+  vec3 r = mix(rd, vec3(1e-7), lessThan(abs(rd), vec3(1e-7)));
+  vec3 inv = 1.0/r, t0 = (bmin-ro)*inv, t1 = (bmax-ro)*inv;
+  vec3 a = min(t0,t1), b = max(t0,t1);
+  return vec2(max(max(a.x,a.y),a.z), min(min(b.x,b.y),b.z));
+}
+vec3 boxN(vec3 p, vec3 bmin, vec3 bmax){
+  vec3 dn = abs(p-bmin), dx = abs(p-bmax); float m = dn.x; vec3 n = vec3(-1,0,0);
+  if (dx.x<m){m=dx.x;n=vec3(1,0,0);} if (dn.y<m){m=dn.y;n=vec3(0,-1,0);} if (dx.y<m){m=dx.y;n=vec3(0,1,0);}
+  if (dn.z<m){m=dn.z;n=vec3(0,0,-1);} if (dx.z<m){m=dx.z;n=vec3(0,0,1);} return n;
+}
+// distance of a point on the box surface to the nearest box edge (glass edge look)
+float edgeDist(vec3 p, vec3 n, vec3 bmin, vec3 bmax){
+  vec3 d = min(p-bmin, bmax-p); vec3 a = abs(n);
+  float e = 1e9;
+  if (a.x < 0.5) e = min(e, d.x); if (a.y < 0.5) e = min(e, d.y); if (a.z < 0.5) e = min(e, d.z);
+  return e;
+}
+float fresnel(float ci, float eta){ // eta = n1/n2
+  ci = clamp(ci, 0., 1.);
+  float s2 = eta*eta*(1.0-ci*ci); if (s2 >= 1.0) return 1.0;
+  float ct = sqrt(1.0-s2);
+  float rs = (eta*ci-ct)/(eta*ci+ct), rp = (ci-eta*ct)/(ci+eta*ct);
+  return 0.5*(rs*rs+rp*rp);
+}
+float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7)))*43758.5453); }
+float noise(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.-2.*f);
+  return mix(mix(hash(i),hash(i+vec2(1,0)),f.x), mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x), f.y); }
+
+vec3 env(vec3 d){
+  vec3 c = mix(vec3(0.035,0.038,0.045), vec3(0.20,0.215,0.235), smoothstep(-0.3, 0.9, d.y));
+  // key softbox
+  float k = dot(d, KEY);
+  if (k > 0.0){
+    vec3 U = normalize(cross(KEY, vec3(0,0,1))), V = cross(U, KEY);
+    vec3 q = d/k - KEY; float a = abs(dot(q,U)), b = abs(dot(q,V));
+    c += vec3(7.5,7.2,6.8) * smoothstep(0.42,0.36,a) * smoothstep(0.30,0.24,b);
+  }
+  // cool rim strip from the right/back
+  vec3 R = normalize(vec3(0.9, 0.35, -0.3));
+  float r = dot(d, R);
+  if (r > 0.0){ vec3 U = normalize(cross(R, vec3(0,1,0))); vec3 q = d/r - R; float a = abs(dot(q,U)), b = abs(q.y);
+    c += vec3(1.6,1.9,2.4) * smoothstep(0.06,0.03,a) * smoothstep(0.9,0.6,b); }
+  return c;
+}
+
+// light transmitted from the key light to a room point through the tank (soft, water-tinted shadow)
+vec3 tankShadow(vec3 pw){
+  mat3 Rt = transpose(uTankRot);
+  vec3 bmin = vec3(-GLASS, -0.012, -0.5*uTank.z-GLASS), bmax = vec3(uTank.x+GLASS, uTank.y, 0.5*uTank.z+GLASS);
+  vec3 acc = vec3(0.0);
+  for (int s=0; s<4; s++){
+    vec2 o = vec2(float(s&1)-0.5, float(s>>1)-0.5) * 0.16;
+    vec3 U = normalize(cross(KEY, vec3(0,0,1))), V = cross(U, KEY);
+    vec3 L = normalize(KEY + o.x*U + o.y*V);
+    vec3 ro = Rt*(pw - uTankPos), rd = Rt*L;
+    vec2 t = boxT(ro, rd, bmin, bmax);
+    vec3 tr = vec3(1.0);
+    if (t.x < t.y && t.y > 0.0){
+      float t0 = max(t.x, 0.0), len = t.y - t0, liq = 0.0;
+      for (int i=0;i<6;i++){ vec3 q = ro + rd*(t0 + len*(float(i)+0.5)/6.0); liq += (q.y < uTank.y && phiAt(q.xy) < 0.0) ? 1.0 : 0.0; }
+      liq /= 6.0;
+      tr = vec3(0.86) * exp(-uAbsorb*len*liq) * mix(1.0, 0.72, liq);
+    }
+    acc += tr;
+  }
+  return acc*0.25;
+}
+
+vec3 shadeRoom(vec3 ro, vec3 rd){
+  float tf = rd.y < -1e-5 ? -ro.y/rd.y : 1e9;
+  float tw = rd.z < -1e-5 ? (WALLZ-ro.z)/rd.z : 1e9;
+  float t = min(tf, tw);
+  if (t > 40.0) return env(rd);
+  vec3 p = ro + rd*t, n, alb;
+  if (tf < tw){
+    n = vec3(0,1,0);
+    float g = noise(p.xz*55.0)*0.5 + noise(p.xz*9.0)*0.5;
+    alb = vec3(0.20,0.205,0.215) * (0.85 + 0.25*g);
+  } else {
+    n = vec3(0,0,1);
+    vec2 uv = p.xy / 0.05; vec2 f = fract(uv), id = floor(uv);
+    float grout = min(min(f.x,1.0-f.x), min(f.y,1.0-f.y));
+    float gm = smoothstep(0.018, 0.04, grout);
+    alb = mix(vec3(0.33,0.33,0.32), vec3(0.78,0.79,0.80)*(0.95+0.07*hash(id)), gm);
+  }
+  vec3 sh = tankShadow(p);
+  float ndl = max(dot(n, KEY), 0.0);
+  // contact darkening under the tank
+  vec3 pl = transpose(uTankRot)*(p - uTankPos);
+  float dxz = length(max(abs(vec2(pl.x - 0.5*uTank.x, pl.z)) - vec2(0.5*uTank.x, 0.5*uTank.z), 0.0));
+  float ao = tf < tw ? mix(0.55, 1.0, smoothstep(0.0, 0.05, dxz)) : 1.0;
+  float fade = exp(-0.12*t*t);
+  vec3 c = alb * (vec3(0.22,0.23,0.25)*ao + vec3(1.35,1.3,1.22)*ndl*sh);
+  if (tf < tw){ float F = 0.04 + 0.5*pow(1.0-max(-rd.y,0.0), 5.0); c = mix(c, env(reflect(rd,n)), F*0.6); }
+  return mix(env(rd)*0.6, c, fade);
+}
+vec3 roomFromLocal(vec3 p, vec3 d){ return shadeRoom(uTankRot*p + uTankPos, uTankRot*d); }
+
+vec3 traceScene(vec3 roW, vec3 rdW){
+  mat3 Rt = transpose(uTankRot);
+  vec3 ro = Rt*(roW - uTankPos), rd = Rt*rdW;
+  vec3 bmin = vec3(0.0, 0.0, -0.5*uTank.z), bmax = vec3(uTank.x, uTank.y, 0.5*uTank.z);
+  vec3 col = vec3(0.0), thr = vec3(1.0);
+  int medium = 0; // 0 room air, 1 tank air, 2 liquid
+  for (int ev = 0; ev < 10; ev++){
+    if (dot(thr, vec3(1.0)) < 0.01) break;
+    if (medium == 0){
+      vec2 tb = boxT(ro, rd, bmin, bmax);
+      vec3 pw = uTankRot*ro + uTankPos, dw = uTankRot*rd;
+      float tf = dw.y < -1e-5 ? -pw.y/dw.y : 1e9;
+      if (tb.x > 1e-5 && tb.x < tb.y && tb.x < tf){
+        vec3 p = ro + rd*tb.x; vec3 n = boxN(p, bmin, bmax);
+        bool top = n.y > 0.5;
+        if (!top){
+          float ci = -dot(rd, n);
+          float F = fresnel(ci, 1.0/1.5);
+          float e = edgeDist(p, n, bmin, bmax);
+          if (e < GLASS){ F = mix(0.6, F, e/GLASS); thr *= vec3(0.55,0.72,0.68); }
+          col += thr * F * roomFromLocal(p, reflect(rd, n));
+          thr *= (1.0 - F) * vec3(0.975, 0.99, 0.985);
+        }
+        if (!top && phiAt(p.xy) < 0.0){ rd = refract(rd, n, 1.0/uIor); medium = 2; }
+        else medium = 1;
+        ro = p + rd*1e-4;
+      } else { col += thr * shadeRoom(pw, dw); break; }
+    } else {
+      bool liquid = medium == 2;
+      float tExit = boxT(ro, rd, bmin, bmax).y;
+      float sxy = max(length(rd.xy), 1e-3);
+      float t = 0.0, tPrev = 0.0, d = phiAt(ro.xy) * (liquid ? -1.0 : 1.0);
+      bool hit = false;
+      for (int i = 0; i < 80; i++){
+        if (d < 0.0){ hit = true; break; }
+        tPrev = t;
+        t += max(d*0.9, uMinStep) / sxy;
+        if (t >= tExit){ t = tExit; d = phiAt((ro+rd*t).xy) * (liquid ? -1.0 : 1.0); hit = d < 0.0; break; }
+        d = phiAt((ro+rd*t).xy) * (liquid ? -1.0 : 1.0);
+      }
+      if (hit){
+        for (int k=0;k<7;k++){ float tm = 0.5*(tPrev+t); if (phiAt((ro+rd*tm).xy)*(liquid?-1.0:1.0) < 0.0) t = tm; else tPrev = tm; }
+      } else t = tExit;
+      if (liquid){ // Beer–Lambert absorption + single-scatter glow
+        vec3 sig = uAbsorb + vec3(uScatter);
+        vec3 T = exp(-sig*t);
+        col += thr * (1.0 - T) * (uScatter/sig) * uScatCol;
+        thr *= T;
+      }
+      vec3 p = ro + rd*t;
+      if (hit){
+        vec3 n = nrmAt(p.xy); // points from liquid into air
+        if (!liquid){ // air -> liquid
+          float ci = -dot(rd, n);
+          float F = fresnel(ci, 1.0/uIor);
+          col += thr * F * roomFromLocal(p, reflect(rd, n));
+          thr *= 1.0 - F;
+          rd = refract(rd, n, 1.0/uIor); medium = 2; ro = p - n*2e-4;
+        } else { // liquid -> air
+          float ci = dot(rd, n);
+          float F = fresnel(ci, uIor);
+          vec3 tdir = refract(rd, -n, uIor);
+          if (F > 0.5 || dot(tdir,tdir) < 0.5){
+            if (F < 1.0) col += thr * (1.0 - F) * roomFromLocal(p, tdir);
+            thr *= F; rd = reflect(rd, n); ro = p - n*2e-4;
+          } else {
+            col += thr * F * uScatCol * 0.25;
+            thr *= 1.0 - F; rd = tdir; medium = 1; ro = p + n*2e-4;
+          }
+        }
+      } else { // leaving through the box
+        vec3 n = boxN(p, bmin, bmax);
+        bool top = n.y > 0.5;
+        float e = edgeDist(p, n, bmin, bmax);
+        if (liquid && !top){
+          float ci = dot(rd, n);
+          float F = fresnel(ci, uIor);
+          vec3 tdir = refract(rd, -n, uIor);
+          if (dot(tdir,tdir) < 0.5){ rd = reflect(rd, n); ro = p - n*1e-4; continue; }
+          thr *= 1.0 - F; rd = tdir;
+        } else if (!top){
+          thr *= 1.0 - fresnel(dot(rd,n), 1.0/1.5);
+        }
+        if (!top){ thr *= vec3(0.975, 0.99, 0.985); if (e < GLASS) thr *= vec3(0.55,0.72,0.68); }
+        medium = 0; ro = p + rd*1e-4;
+      }
+    }
+  }
+  return col;
+}
+
+vec3 aces(vec3 x){ return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14), 0.0, 1.0); }
+void main(){
+  vec2 uv = (gl_FragCoord.xy / uRes)*2.0 - 1.0;
+  uv += uShift;
+  vec3 rd = normalize(uCam * vec3(uv.x*uTanFov*uRes.x/uRes.y, uv.y*uTanFov, -1.0));
+  vec3 c = traceScene(uCamPos, rd);
+  c = aces(c*0.95);
+  float vig = 1.0 - 0.28*dot(vUv-0.5, vUv-0.5)*2.0;
+  c *= vig;
+  c = pow(c, vec3(1.0/2.2));
+  c += (hash(gl_FragCoord.xy + uTime) - 0.5)/255.0;
+  outColor = vec4(c, 1.0);
+}`;
+
+const FS_SCI = `#version 300 es
+precision highp float; precision highp sampler2D;
+in vec2 vUv; out vec4 o;
+uniform sampler2D uField, uPhiRaw; uniform int uMode; uniform vec2 uRange; uniform vec4 uRect; uniform float uH;
+vec3 viridis(float t){
+  const vec3 c0=vec3(0.2777,0.0054,0.3341), c1=vec3(0.1051,1.4046,1.3846), c2=vec3(-0.3309,0.2148,0.0951),
+             c3=vec3(-4.6342,-5.7991,-19.3324), c4=vec3(6.2283,14.1799,56.6906), c5=vec3(4.7764,-13.7451,-65.3530), c6=vec3(-5.4355,4.6459,26.3124);
+  return c0+t*(c1+t*(c2+t*(c3+t*(c4+t*(c5+t*c6)))));
+}
+vec3 diverging(float t){ // blue - near-white - red
+  vec3 a = vec3(0.17,0.32,0.70), m = vec3(0.94,0.94,0.93), b = vec3(0.74,0.13,0.16);
+  return t < 0.5 ? mix(a, m, smoothstep(0.0,1.0,t*2.0)) : mix(m, b, smoothstep(0.0,1.0,t*2.0-1.0));
+}
+void main(){
+  vec2 q = (vUv - uRect.xy) / (uRect.zw - uRect.xy);
+  if (any(lessThan(q, vec2(0))) || any(greaterThan(q, vec2(1)))){ o = vec4(vec3(0.055,0.06,0.07),1); return; }
+  float v = texture(uField, q).r, ph = texture(uPhiRaw, q).r;
+  float t = clamp((v - uRange.x)/(uRange.y - uRange.x), 0.0, 1.0);
+  vec3 c = uMode == 1 ? diverging(t) : viridis(t);
+  if (ph > 0.0) c = mix(c, vec3(0.5), 0.45) * 0.8;      // air: muted
+  float w = fwidth(ph);
+  float line = 1.0 - smoothstep(0.6*w, 1.6*w, abs(ph));
+  c = mix(c, uMode == 1 ? vec3(0.05) : vec3(1.0), line);
+  o = vec4(pow(c, vec3(1.0)), 1.0);
+}`;
+
+class Renderer {
+  constructor(canvas) {
+    const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, preserveDrawingBuffer: false });
+    if (!gl) throw new Error('WebGL2 is not available in this browser.');
+    this.gl = gl; this.canvas = canvas;
+    this.canRenderFloat = !!gl.getExtension('EXT_color_buffer_float');
+    this.progUp = this.program(VS, FS_UP); this.progRay = this.program(VS, FS_RAY); this.progSci = this.program(VS, FS_SCI);
+    const vb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    this.vao = gl.createVertexArray(); gl.bindVertexArray(this.vao);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    this.tex = {}; this.uploaded = {}; this.nx = 0; this.ny = 0;
+  }
+  program(vs, fs) {
+    const gl = this.gl;
+    const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
+    const p = gl.createProgram();
+    gl.attachShader(p, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+    gl.bindAttribLocation(p, 0, 'aPos'); gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    p.u = {}; const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+    for (let i = 0; i < n; i++) { const info = gl.getActiveUniform(p, i); p.u[info.name] = gl.getUniformLocation(p, info.name); }
+    return p;
+  }
+  makeTex(w, h, filter) {
+    const gl = this.gl, t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, w, h, 0, gl.RED, gl.HALF_FLOAT, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return t;
+  }
+  ensureSize(nx, ny) {
+    if (nx === this.nx && ny === this.ny) return;
+    const gl = this.gl; this.nx = nx; this.ny = ny;
+    for (const k of ['A', 'B', 'speed', 'vort', 'pres']) this.tex[k] = this.makeTex(nx, ny, gl.LINEAR);
+    this.uploaded = {};
+    const S = Math.max(1, Math.min(4, Math.floor(2048 / nx)));
+    this.hiW = nx * S; this.hiH = ny * S;
+    if (this.canRenderFloat) {
+      this.tex.hi = this.makeTex(this.hiW, this.hiH, gl.LINEAR);
+      this.fbo = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.tex.hi, 0);
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) this.canRenderFloat = false;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    }
+  }
+  upload(slot, frame, field) {
+    const key = slot;
+    if (this.uploaded[key] === frame[field]) return;
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, this.tex[slot]);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, this.nx, this.ny, gl.RED, gl.FLOAT, frame[field]);
+    this.uploaded[key] = frame[field];
+  }
+  bindTex(unit, tex, prog, name) { const gl = this.gl; gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex); gl.uniform1i(prog.u[name], unit); }
+  resize(scale) {
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5) * scale;
+    const w = Math.max(1, Math.round(this.canvas.clientWidth * dpr)), h = Math.max(1, Math.round(this.canvas.clientHeight * dpr));
+    if (this.canvas.width !== w || this.canvas.height !== h) { this.canvas.width = w; this.canvas.height = h; }
+  }
+  drawReal(fa, fb, alpha, cam, look, tank) {
+    const gl = this.gl;
+    this.ensureSize(fa.nx, fa.ny);
+    this.upload('A', fa, 'phi'); this.upload('B', fb, 'phi');
+    let phiTex = this.tex.A, texel = [1 / fa.nx, 1 / fa.ny];
+    if (this.canRenderFloat) {
+      const p = this.progUp; gl.useProgram(p);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo); gl.viewport(0, 0, this.hiW, this.hiH);
+      this.bindTex(0, this.tex.A, p, 'uA'); this.bindTex(1, this.tex.B, p, 'uB');
+      gl.uniform1f(p.u.uMix, alpha); gl.uniform2i(p.u.uN, fa.nx, fa.ny); gl.uniform2f(p.u.uHi, this.hiW, this.hiH);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      phiTex = this.tex.hi; texel = [1 / this.hiW, 1 / this.hiH];
+    }
+    const p = this.progRay; gl.useProgram(p);
+    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+    this.bindTex(0, phiTex, p, 'uPhi');
+    gl.uniform2f(p.u.uPhiTexel, texel[0], texel[1]);
+    gl.uniform3f(p.u.uTank, fa.W, fa.H, TANK_DEPTH);
+    gl.uniformMatrix3fv(p.u.uTankRot, false, tank.rot); gl.uniform3fv(p.u.uTankPos, tank.pos);
+    gl.uniform3fv(p.u.uCamPos, cam.pos); gl.uniformMatrix3fv(p.u.uCam, false, cam.basis); gl.uniform1f(p.u.uTanFov, cam.tanFov);
+    gl.uniform2f(p.u.uShift, cam.shift[0], cam.shift[1]);
+    gl.uniform2f(p.u.uRes, this.canvas.width, this.canvas.height);
+    gl.uniform3fv(p.u.uAbsorb, look.absorb); gl.uniform1f(p.u.uScatter, look.scatter); gl.uniform3fv(p.u.uScatCol, look.scatCol);
+    gl.uniform1f(p.u.uIor, look.ior); gl.uniform1f(p.u.uMinStep, 0.3 * fa.W / fa.nx); gl.uniform1f(p.u.uTime, (performance.now() % 1000));
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+  drawSci(f, mode, range, rect) {
+    const gl = this.gl;
+    this.ensureSize(f.nx, f.ny);
+    const field = mode === 'vort' ? 'vort' : mode === 'speed' ? 'speed' : 'pres';
+    this.upload(field, f, field); this.upload('A', f, 'phi');
+    const p = this.progSci; gl.useProgram(p);
+    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+    this.bindTex(0, this.tex[field], p, 'uField'); this.bindTex(1, this.tex.A, p, 'uPhiRaw');
+    gl.uniform1i(p.u.uMode, mode === 'vort' ? 1 : 0); gl.uniform2f(p.u.uRange, range[0], range[1]);
+    gl.uniform4f(p.u.uRect, rect[0], rect[1], rect[2], rect[3]);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+}
+
+// =====================================================================
+//  App state
+// =====================================================================
+const TANK_DEPTH = 0.12;   // m, depth of the rendered tank (out of plane)
+const GLASS_BASE = 0.012;  // m, glass bottom thickness
+const $ = (id) => document.getElementById(id);
+const lib = createTwoPhaseLib();
+
+const state = {
+  frames: [], live: null, mode: 'live', playT: 0, playing: false, playSpeed: 1,
+  view: 'real', running: true, dirty: true, memBytes: 0,
+  cam: defaultCam(),
+  look: { dye: 0.35, scale: 0.8 },
+  simRate: { lastT: 0, lastWall: 0, rate: 0 },
+  last: null,
+};
+const MAX_MEM = 220e6;
+function defaultCam() { return { yaw: 0.30, pitch: 0.17, dist: 1.32, target: [0, 0.17, 0] }; }
+
+function liquidLook(key, dye) {
+  // pure-water absorption (1/m, approx. R,G,B) plus a blue food-dye contribution
+  if (key === 'oil') return { absorb: [1.2 + 25 * dye, 3.0 + 45 * dye, 9 + 90 * dye], scatter: 0.4, scatCol: [0.9, 0.7, 0.3], ior: 1.47 };
+  if (key === 'glycerol') return { absorb: [0.4 + 14 * dye, 0.08 + 4 * dye, 0.05 + 1 * dye], scatter: 0.2, scatCol: [0.5, 0.7, 0.8], ior: 1.473 };
+  return { absorb: [0.45 + 16 * dye, 0.065 + 5.5 * dye, 0.02 + 0.8 * dye], scatter: 0.15 + 0.6 * dye, scatCol: [0.12, 0.35, 0.55], ior: 1.333 };
+}
+
+// populate selects
+for (const [k, s] of Object.entries(lib.SCENES)) $('scene').add(new Option(s.name, k));
+for (const [k, l] of Object.entries(lib.LIQUIDS)) $('liquid').add(new Option(l.name, k));
+
+let renderer;
+try { renderer = new Renderer($('gl')); }
+catch (e) { $('msg').style.display = 'block'; $('msg').textContent = 'Cannot start the renderer: ' + e.message; throw e; }
+
+const host = new SimHost(onFrame, (msg) => { $('msg').style.display = 'block'; $('msg').textContent = 'Simulation stopped: ' + msg + ' — press Restart.'; });
+
+function frameBytes(f) { return f.phi.byteLength * 4; }
+function onFrame(f) {
+  if (f.gen !== state.gen) return; // stale frame from a previous run
+  state.live = f; state.dirty = true;
+  if (f.record) {
+    state.frames.push(f); state.memBytes += frameBytes(f);
+    while (state.memBytes > MAX_MEM && state.frames.length > 2) state.memBytes -= frameBytes(state.frames.shift());
+    updateTimeline();
+  }
+  const now = performance.now(), sr = state.simRate;
+  if (now - sr.lastWall > 1000) { if (sr.lastWall) sr.rate = (f.t - sr.lastT) / ((now - sr.lastWall) / 1000); sr.lastT = f.t; sr.lastWall = now; }
+  updateStats(f);
+}
+
+function tankParams() { return { tilt: +$('tilt').value * Math.PI / 180, amp: +$('samp').value / 1000, ratio: +$('sfreq').value }; }
+function reset() {
+  const [nx, ny] = $('grid').value.split('x').map(Number);
+  const scene = $('scene').value, sc = lib.SCENES[scene];
+  if (sc.slosh) { $('samp').value = sc.slosh.amp * 1000; $('sfreq').value = sc.slosh.ratio; }
+  else { $('samp').value = 0; }
+  if (scene !== 'pool') $('tilt').value = 0;
+  syncLabels();
+  state.frames = []; state.memBytes = 0; state.live = null; state.mode = 'live'; state.playing = false;
+  state.simRate = { lastT: 0, lastWall: 0, rate: 0 };
+  $('msg').style.display = 'none';
+  state.gen = (state.gen || 0) + 1;
+  host.post({ type: 'reset', gen: state.gen, opts: { nx, ny, scene, liquid: $('liquid').value }, tank: tankParams() });
+  host.post({ type: 'run', running: state.running });
+  setModeButtons(); updateTimeline();
+}
+
+// =====================================================================
+//  UI wiring
+// =====================================================================
+function syncLabels() {
+  $('tiltV').textContent = (+$('tilt').value).toFixed(1) + '°';
+  $('sampV').textContent = (+$('samp').value).toFixed(1) + ' mm';
+  const f1 = state.live ? state.live.stats.f1 : null;
+  $('sfreqV').textContent = (+$('sfreq').value).toFixed(2) + ' f₁';
+  $('sfreqV').title = f1 ? (f1 * +$('sfreq').value).toFixed(3) + ' Hz' : '';
+  $('dyeV').textContent = (+$('dye').value).toFixed(2);
+  $('rscaleV').textContent = (+$('rscale').value).toFixed(2);
+}
+for (const id of ['tilt', 'samp', 'sfreq']) $(id).addEventListener('input', () => { syncLabels(); host.post({ type: 'tank', tank: tankParams() }); });
+$('dye').addEventListener('input', () => { state.look.dye = +$('dye').value; syncLabels(); state.dirty = true; });
+$('rscale').addEventListener('input', () => { state.look.scale = +$('rscale').value; syncLabels(); state.dirty = true; });
+$('btnReset').onclick = reset;
+$('scene').onchange = reset; $('liquid').onchange = reset; $('grid').onchange = reset;
+$('btnRun').onclick = () => { state.running = !state.running; $('btnRun').textContent = state.running ? 'Pause' : 'Run'; host.post({ type: 'run', running: state.running }); };
+for (const b of $('viewSeg').querySelectorAll('button')) b.onclick = () => {
+  state.view = b.dataset.v; for (const o of $('viewSeg').querySelectorAll('button')) o.classList.toggle('on', o === b);
+  $('legend').style.display = state.view === 'real' ? 'none' : 'block'; state.dirty = true;
+};
+function setModeButtons() {
+  $('btnLive').classList.toggle('on', state.mode === 'live');
+  $('btnPlay').classList.toggle('on', state.mode === 'replay' && state.playing);
+  $('btnPlay').textContent = state.mode === 'replay' && state.playing ? '❚❚ Pause' : '▶ Replay';
+}
+$('btnLive').onclick = () => { state.mode = 'live'; state.playing = false; setModeButtons(); state.dirty = true; };
+$('btnPlay').onclick = () => {
+  if (!state.frames.length) return;
+  if (state.mode === 'replay' && state.playing) state.playing = false;
+  else {
+    if (state.mode !== 'replay' || state.playT >= state.frames[state.frames.length - 1].t - 1e-6) state.playT = state.frames[0].t;
+    state.mode = 'replay'; state.playing = true;
+  }
+  setModeButtons(); state.dirty = true;
+};
+$('pspeed').onchange = () => { state.playSpeed = +$('pspeed').value; };
+$('tslider').addEventListener('input', () => {
+  if (!state.frames.length) return;
+  state.mode = 'replay'; state.playing = false;
+  state.playT = state.frames[0].t + (+$('tslider').value / 1000) * (state.frames[state.frames.length - 1].t - state.frames[0].t);
+  setModeButtons(); state.dirty = true;
+});
+function updateTimeline() {
+  const n = state.frames.length;
+  $('tslider').max = 1000;
+  if (!n) { $('tslider').value = 0; return; }
+  const t0 = state.frames[0].t, t1 = state.frames[n - 1].t;
+  const t = state.mode === 'replay' ? state.playT : t1;
+  $('tslider').value = t1 > t0 ? Math.round(1000 * (t - t0) / (t1 - t0)) : 1000;
+}
+
+function fmt(x, d) { return Number.isFinite(x) ? x.toFixed(d) : '–'; }
+function updateStats(f) {
+  const s = f.stats, now = performance.now();
+  if (state._lastStats && now - state._lastStats < 250) return;
+  state._lastStats = now;
+  const rows = [
+    ['sim time', fmt(s.t, 3) + ' s'],
+    ['speed', fmt(state.simRate.rate, 3) + '× real time'],
+    ['grid / h', `${f.nx}×${f.ny} / ${fmt(f.W / f.nx * 1000, 2)} mm`],
+    ['time step', fmt(s.dt * 1000, 3) + ' ms  (' + fmt(s.stepMs, 1) + ' ms CPU)'],
+    ['PCG iters', s.pcgIters + '  (res ' + s.pcgRes.toExponential(1) + ')'],
+    ['max |u| liquid', fmt(s.umax, 3) + ' m/s'],
+    ['max |∇·u|', s.divMax.toExponential(1) + ' 1/s'],
+    ['vol. correction', (s.volDrift * 100).toExponential(1) + ' %/step'],
+    ['kinetic energy', fmt(s.ke, 4) + ' J/m'],
+    ['ρ, μ, σ (liquid)', `${s.rhoL} kg/m³, ${s.muL} Pa·s, ${s.sigma} N/m`],
+    ['f₁ sloshing', fmt(s.f1, 3) + ' Hz'],
+  ];
+  $('stats').innerHTML = rows.map(([a, b]) => `<span>${a}</span><span>${b}</span>`).join('');
+}
+
+// ---------------------------------------------------------------- camera
+function camera() {
+  const c = state.cam;
+  const cp = Math.cos(c.pitch), sp = Math.sin(c.pitch);
+  const pos = [c.target[0] + c.dist * cp * Math.sin(c.yaw), c.target[1] + c.dist * sp, c.target[2] + c.dist * cp * Math.cos(c.yaw)];
+  const f = norm(sub(c.target, pos)); const r = norm(cross(f, [0, 1, 0])); const u = cross(r, f);
+  // columns: right, up, back (-forward)
+  const basis = [r[0], r[1], r[2], u[0], u[1], u[2], -f[0], -f[1], -f[2]];
+  // lens shift: centre the tank in the area left of the control panel and above the timeline
+  const cw = Math.max($('gl').clientWidth, 1), ch = Math.max($('gl').clientHeight, 1);
+  const shift = [cw > 700 ? 158 / (cw / 2) : 0, -30 / (ch / 2)];
+  return { pos, basis, tanFov: Math.tan(17 * Math.PI / 180), r, u, f, shift };
+}
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const norm = (a) => { const l = Math.hypot(a[0], a[1], a[2]); return [a[0] / l, a[1] / l, a[2] / l]; };
+function tankTransform(f) {
+  const th = f.tank.tilt, c = Math.cos(th), s = Math.sin(th);
+  const rot = [c, s, 0, -s, c, 0, 0, 0, 1]; // column-major: local x -> (c,s,0), local y -> (-s,c,0)
+  const lift = 0.5 * f.W * Math.abs(s);
+  const cx = f.tank.x, cy = GLASS_BASE + lift;
+  // world = R*(local - (W/2,0,0)) + (cx, cy, 0)
+  const pos = [cx - c * 0.5 * f.W, cy - s * 0.5 * f.W, 0];
+  return { rot, pos, c, s };
+}
+function domainRect(f) { // science view: domain rectangle in uv space
+  const cw = $('gl').clientWidth, ch = $('gl').clientHeight;
+  const availW = cw - 340, availH = ch - 120;
+  const sc = Math.min(availW / f.W, availH / f.H);
+  const w = f.W * sc, h = f.H * sc, x0 = 24 + (availW - w) / 2, y0 = 70 + (availH - h) / 2;
+  return [x0 / cw, 1 - (y0 + h) / ch, (x0 + w) / cw, 1 - y0 / ch];
+}
+// mouse -> simulation coordinates (m) or null
+function pickSim(ev) {
+  const f = state.live; if (!f) return null;
+  const rect = $('gl').getBoundingClientRect();
+  const ux = (ev.clientX - rect.left) / rect.width, uy = 1 - (ev.clientY - rect.top) / rect.height;
+  if (state.view !== 'real') {
+    const r = domainRect(f);
+    return [(ux - r[0]) / (r[2] - r[0]) * f.W, (uy - r[1]) / (r[3] - r[1]) * f.H];
+  }
+  const cam = camera(), asp = rect.width / rect.height;
+  const x = (ux * 2 - 1 + cam.shift[0]) * cam.tanFov * asp, y = (uy * 2 - 1 + cam.shift[1]) * cam.tanFov;
+  const d = norm([cam.r[0] * x + cam.u[0] * y + cam.f[0], cam.r[1] * x + cam.u[1] * y + cam.f[1], cam.r[2] * x + cam.u[2] * y + cam.f[2]]);
+  const T = tankTransform(f);
+  // to local: Rt*(p - pos)
+  const toL = (v) => [T.c * v[0] + T.s * v[1], -T.s * v[0] + T.c * v[1], v[2]];
+  const o = toL(sub(cam.pos, T.pos)), dl = toL(d);
+  if (Math.abs(dl[2]) < 1e-6) return null;
+  const t = -o[2] / dl[2]; if (t < 0) return null;
+  return [o[0] + dl[0] * t, o[1] + dl[1] * t];
+}
+let drag = null;
+const cv = $('gl');
+cv.addEventListener('contextmenu', (e) => e.preventDefault());
+cv.addEventListener('pointerdown', (e) => {
+  cv.setPointerCapture(e.pointerId);
+  if (e.button === 2 || e.shiftKey || (state.view === 'real' && e.button === 1)) { drag = { kind: 'orbit', x: e.clientX, y: e.clientY }; return; }
+  const p = pickSim(e); if (!p) return;
+  drag = { kind: 'stir', p, t: performance.now(), vx: 0, vy: 0 };
+  sendMouse(true, p, 0, 0);
+});
+cv.addEventListener('pointermove', (e) => {
+  if (!drag) return;
+  if (drag.kind === 'orbit') {
+    state.cam.yaw -= (e.clientX - drag.x) * 0.005; state.cam.pitch = Math.max(-0.1, Math.min(1.3, state.cam.pitch + (e.clientY - drag.y) * 0.005));
+    drag.x = e.clientX; drag.y = e.clientY; state.dirty = true; return;
+  }
+  const p = pickSim(e); if (!p) return;
+  const now = performance.now(), dt = Math.max((now - drag.t) / 1000, 1e-3);
+  const a = Math.min(1, dt / 0.06);
+  drag.vx += a * ((p[0] - drag.p[0]) / dt - drag.vx); drag.vy += a * ((p[1] - drag.p[1]) / dt - drag.vy);
+  const sp = Math.hypot(drag.vx, drag.vy), cap = 2.5; if (sp > cap) { drag.vx *= cap / sp; drag.vy *= cap / sp; }
+  drag.p = p; drag.t = now;
+  sendMouse(true, p, drag.vx, drag.vy);
+});
+const endDrag = () => { if (drag && drag.kind === 'stir') sendMouse(false, drag.p, 0, 0); drag = null; };
+cv.addEventListener('pointerup', endDrag); cv.addEventListener('pointercancel', endDrag);
+cv.addEventListener('wheel', (e) => { e.preventDefault(); state.cam.dist = Math.max(0.45, Math.min(2.5, state.cam.dist * Math.exp(e.deltaY * 0.001))); state.dirty = true; }, { passive: false });
+cv.addEventListener('dblclick', () => { state.cam = defaultCam(); state.dirty = true; });
+function sendMouse(active, p, vx, vy) { host.post({ type: 'mouse', mouse: { active, x: p[0], y: p[1], vx, vy, r: 0.035 } }); }
+window.addEventListener('resize', () => { state.dirty = true; });
+
+// ---------------------------------------------------------------- legend
+const LEG = {
+  vort: { title: 'Vorticity ω (1/s)', css: 'linear-gradient(90deg,#2b52b3,#f0f0ee,#bd2129)' },
+  speed: { title: 'Speed |u| (m/s)', css: 'linear-gradient(90deg,#440154,#3b528b,#21918c,#5ec962,#fde725)' },
+  pres: { title: 'Pressure p (Pa, gauge)', css: 'linear-gradient(90deg,#440154,#3b528b,#21918c,#5ec962,#fde725)' },
+};
+function fieldRange(f, mode) {
+  const a = mode === 'vort' ? f.vort : mode === 'speed' ? f.speed : f.pres, phi = f.phi;
+  // robust range over the liquid and the interface band
+  const vals = []; const step = Math.max(1, Math.floor(a.length / 6000));
+  for (let i = 0; i < a.length; i += step) if (phi[i] < 3 * f.W / f.nx) vals.push(a[i]);
+  if (!vals.length) return [0, 1];
+  if (mode === 'vort') { const m = vals.map(Math.abs).sort((x, y) => x - y); const v = Math.max(m[Math.floor(m.length * 0.985)] || 1, 1); return [-v, v]; }
+  vals.sort((x, y) => x - y);
+  if (mode === 'speed') return [0, Math.max(vals[Math.floor(vals.length * 0.995)], 0.01)];
+  return [Math.min(vals[0], 0), Math.max(vals[vals.length - 1], 1)];
+}
+
+// ---------------------------------------------------------------- main loop
+let lastWall = performance.now();
+function frame() {
+  const now = performance.now(), wdt = (now - lastWall) / 1000; lastWall = now;
+  host.tickMainThread();
+  if (state.mode === 'replay' && state.playing && state.frames.length) {
+    state.playT += wdt * state.playSpeed;
+    const tEnd = state.frames[state.frames.length - 1].t;
+    if (state.playT >= tEnd) { state.playT = tEnd; state.playing = false; setModeButtons(); }
+    state.dirty = true; updateTimeline();
+  }
+  let fa = null, fb = null, alpha = 0;
+  if (state.mode === 'live') { fa = fb = state.live; }
+  else if (state.frames.length) {
+    const fr = state.frames, t = state.playT;
+    let lo = 0, hi = fr.length - 1;
+    while (hi - lo > 1) { const m = (lo + hi) >> 1; if (fr[m].t <= t) lo = m; else hi = m; }
+    fa = fr[lo]; fb = fr[hi]; alpha = fb.t > fa.t ? Math.min(1, Math.max(0, (t - fa.t) / (fb.t - fa.t))) : 0;
+    if (t <= fa.t) alpha = 0;
+  }
+  if (fa) {
+    $('tlabel').textContent = `t = ${(state.mode === 'live' ? fa.t : state.playT).toFixed(3)} s` + (state.mode === 'live' ? ' (live)' : '');
+    $('badge').textContent = state.mode === 'live' ? `computing… ${fmt(state.simRate.rate, 2)}× real time — Replay plays recorded frames at true speed` : `replay ${state.playSpeed}×  ·  ${state.frames.length} frames @ 30 fps sim-time`;
+  }
+  if (fa && state.dirty) {
+    state.dirty = false;
+    renderer.resize(state.look.scale);
+    if (state.view === 'real') {
+      const look = liquidLook($('liquid').value, state.look.dye);
+      const tank = alpha > 0 && fb !== fa ? tankTransform({ W: fa.W, tank: { tilt: fa.tank.tilt + (fb.tank.tilt - fa.tank.tilt) * alpha, x: fa.tank.x + (fb.tank.x - fa.tank.x) * alpha } }) : tankTransform(fa);
+      renderer.drawReal(fa, fb, alpha, camera(), look, tank);
+    } else {
+      const f = alpha > 0.5 ? fb : fa;
+      const range = fieldRange(f, state.view);
+      renderer.drawSci(f, state.view, range, domainRect(f));
+      const L = LEG[state.view];
+      $('legTitle').textContent = L.title; $('legBar').style.background = L.css;
+      const d = (x) => Math.abs(x) >= 100 ? x.toFixed(0) : Math.abs(x) >= 1 ? x.toFixed(2) : x.toFixed(3);
+      $('legMin').textContent = d(range[0]); $('legMax').textContent = d(range[1]); $('legMid').textContent = d(0.5 * (range[0] + range[1]));
+    }
+  }
+  requestAnimationFrame(frame);
+}
+syncLabels();
+reset();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

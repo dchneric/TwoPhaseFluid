@@ -1,0 +1,4 @@
+// Ported from index.html (WebGL2) to desktop GLSL.
+#version 330 core
+layout(location = 0) in vec2 aPos; out vec2 vUv;
+void main(){ vUv = aPos*0.5+0.5; gl_Position = vec4(aPos,0.,1.); }
