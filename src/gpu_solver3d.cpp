@@ -52,6 +52,19 @@ Scene3D makeScene3D(int scene, int nx, int ny, int nz, double h, int liquid2) {
   };
   auto sph = [](double x, double y, double z, double cx, double cy, double cz, double r) { return std::sqrt((x - cx) * (x - cx) + (y - cy) * (y - cy) + (z - cz) * (z - cz)) - r; };
   const double B = 9; // "infinite" box extent
+  // Rayleigh-Taylor: interface perturbation, a sum of wall-compatible cosine modes
+  // cos(m pi x / W) cos(n pi z / D) with fixed pseudo-random weights, peak about 3 mm
+  struct Mode { int m, n; double a; };
+  std::vector<Mode> modes;
+  if (scene == SCENE_FINGERS) {
+    unsigned s = 12345u; auto rnd = [&] { s = s * 1664525u + 1013904223u; return (s >> 8) / 16777216.0; };
+    double sum = 0;
+    for (int m = 2; m <= 9; m++) for (int n = 0; n <= (nz > 1 ? 4 : 0); n++) {
+      double a = (rnd() - 0.5) / (1 + 0.15 * (m + n)); modes.push_back({ m, n, a }); sum += std::fabs(a);
+    }
+    for (auto& md : modes) md.a *= 0.003 / sum * 2.5; // the extreme of the sum is rarely reached: scale for ~3 mm peaks
+  }
+  const double W = nx * h;
   for (int k = 0; k < nz; k++) for (int j = 0; j < ny; j++) for (int i = 0; i < nx; i++) {
     double x = (i + 0.5) * h, y = (j + 0.5) * h, z = (k + 0.5) * h, d;
     switch (scene) {
@@ -66,6 +79,8 @@ Scene3D makeScene3D(int scene, int nx, int ny, int nz, double h, int liquid2) {
       case SCENE_SLOSH: d = box(x, y, z, -1, -1, -1, B, 0.12, B); S.sloshAmp = 0.012; break;
       case SCENE_POOL: d = box(x, y, z, -1, -1, -1, B, 0.16, B); break;
       case SCENE_CORNER: d = std::min(box(x, y, z, -1, -1, -1, 0.15, 0.26, 0.5 * D), box(x, y, z, -1, -1, -1, B, 0.015, B)); break;
+      case SCENE_FINGERS: d = box(x, y, z, -1, -1, -1, B, 0.15, B); break; // one liquid: just a pool
+      case SCENE_PLUME: d = box(x, y, z, -1, -1, -1, B, 0.20, B); break;
       default: d = box(x, y, z, -1, -1, -1, 0.12, 0.24, B); break;
     }
     double d2 = 1e9; // liquid 2
@@ -87,6 +102,20 @@ Scene3D makeScene3D(int scene, int nx, int ny, int nz, double h, int liquid2) {
           break;
         }
         case SCENE_CORNER: d = box(x, y, z, -1, -1, -1, 0.15, 0.26, 0.5 * D); d2 = box(x, y, z, 0.45, -1, 0.5 * D, B, 0.20, B); break;
+        case SCENE_FINGERS: {
+          // the heavier liquid on top of the lighter one, air above: 10 cm lower layer, 5 cm upper layer
+          double eta = 0.10;
+          for (auto& md : modes) eta += md.a * std::cos(md.m * PI * x / W) * (nz > 1 ? std::cos(md.n * PI * z / D) : 1.0);
+          const double lower = y - eta, upper = std::max(eta - y, y - 0.15);
+          if (heavy) { d = lower; d2 = upper; } else { d2 = lower; d = upper; }
+          break;
+        }
+        case SCENE_PLUME: {
+          // a 5 cm-radius blob of liquid 2 in a 20 cm pool: at the bottom if it floats, under the surface if it sinks
+          d2 = sph(x, y, z, 0.27, heavy ? 0.13 : 0.065, zc, 0.05);
+          d = std::max(box(x, y, z, -1, -1, -1, B, 0.20, B), -d2);
+          break;
+        }
         default: d = box(x, y, z, -1, -1, -1, 0.12, 0.24, B); d2 = box(x, y, z, 0.12, -1, -1, 0.24, 0.24, B); d2 = std::max(d2, -d); break;
       }
       S.phi2[i + (size_t)nx * (j + (size_t)ny * k)] = d2;
@@ -146,7 +175,15 @@ GpuSolver3D::GpuSolver3D(int nx_, int ny_, int nz_, double W_, int liq, int liq2
   GLint maxBlock = 0; glGetIntegerv(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &maxBlock);
   if (maxBlock > 0 && (double)total * 4 > (double)(unsigned)maxBlock) throw std::runtime_error("grid too large for one GPU storage buffer");
   glGenBuffers(1, &bufF); glBindBuffer(GL_SHADER_STORAGE_BUFFER, bufF);
-  { std::vector<float> z(total, 0.0f); glBufferData(GL_SHADER_STORAGE_BUFFER, total * 4, z.data(), GL_DYNAMIC_COPY); }
+  { // Immutable storage without CPU-mapping flags tells the driver the buffer is GPU-only, so it goes
+    // to video memory; glBufferData's usage is only a hint, and a large buffer placed in system memory
+    // makes every kernel many times slower. (GL 4.4 / ARB_buffer_storage; uploads use glBufferSubData.)
+    typedef void(APIENTRY * PFN_BufferStorage)(GLenum, ptrdiff_t, const void*, GLbitfield);
+    static PFN_BufferStorage bufferStorage = (PFN_BufferStorage)wglGetProcAddress("glBufferStorage");
+    std::vector<float> z(total, 0.0f);
+    if (bufferStorage) bufferStorage(GL_SHADER_STORAGE_BUFFER, (ptrdiff_t)(total * 4), z.data(), 0x0100 /* GL_DYNAMIC_STORAGE_BIT */);
+    else glBufferData(GL_SHADER_STORAGE_BUFFER, total * 4, z.data(), GL_DYNAMIC_COPY);
+  }
   glGenBuffers(1, &bufS); glBindBuffer(GL_SHADER_STORAGE_BUFFER, bufS);
   { std::vector<double> z(S_COUNT, 0.0); glBufferData(GL_SHADER_STORAGE_BUFFER, S_COUNT * 8, z.data(), GL_DYNAMIC_COPY); }
   glGenBuffers(1, &bufI); glBindBuffer(GL_SHADER_STORAGE_BUFFER, bufI);

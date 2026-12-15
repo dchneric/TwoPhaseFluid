@@ -269,6 +269,14 @@ int main(int argc, char** argv) {
     {"bench3", [] { bench3(64, 40, 16, 1.0, SCENE_DAM); bench3(96, 60, 24, 0.5, SCENE_DAM); bench3(128, 80, 32, 0.25, SCENE_DAM); }},
     {"mp", [] { hydroMP(64, 40, 16, 0); hydroMP(64, 40, 16, 2); laplaceMP(64, 40, 16, 0); laplaceMP(128, 80, 1, 0); hydroMP(128, 80, 1, 0); }},
     {"mpbench", [] { benchMP(128, 80, 1, 0, SCENE_SLOSH, 2.0); benchMP(64, 40, 16, 0, SCENE_DAM, 1.0); benchMP(64, 40, 16, 2, SCENE_DROP, 1.0); benchMP(64, 40, 16, 1, SCENE_BUBBLES, 1.0); }},
+    {"rt", [] { rtMP(128, 80); rtMP(256, 160); }},
+    {"rt512", [] { rtMP(512, 320); }},
+    {"benchgrid", [] { // TP_GRID="nx,ny,nz,liquid2,scene,seconds" (liquid2 -1: one liquid)
+      int nx = 64, ny = 40, nz = 16, l2 = -1, sc = SCENE_CORNER; double T = 0.1;
+      if (const char* e = getenv("TP_GRID")) sscanf(e, "%d,%d,%d,%d,%d,%lf", &nx, &ny, &nz, &l2, &sc, &T);
+      if (l2 < 0) bench3(nx, ny, nz, T, sc); else benchMP(nx, ny, nz, l2, sc, T); }},
+    {"benchoff", [] { bench3(128, 80, 64, 0.1, SCENE_CORNER); benchMP(128, 80, 64, 2, SCENE_FINGERS, 0.1); bench3(160, 100, 80, 0.05, SCENE_CORNER); benchMP(160, 100, 80, 2, SCENE_FINGERS, 0.05); }},
+    {"mpnew", [] { benchMP(48, 30, 24, 2, SCENE_FINGERS, 1.5); benchMP(48, 30, 24, 0, SCENE_PLUME, 1.5); benchMP(128, 80, 1, 2, SCENE_FINGERS, 1.5); }},
     {"mpdam", [] { benchMP(64, 40, 16, 0, SCENE_DAM, 1.0); }}, {"mpdrop", [] { benchMP(64, 40, 16, 2, SCENE_DROP, 1.0); benchMP(64, 40, 16, 1, SCENE_BUBBLES, 1.0); }}, {"bench3s", [] { bench3(64, 40, 16, 0.6, SCENE_DAM); bench3(96, 60, 24, 0.3, SCENE_DAM); }}, {"profile3", [] { GpuSolver3D g(96, 60, 24, 0.6, 0); g.load(makeScene3D(SCENE_DAM, 96, 60, 24, g.h)); g.advance(10, 20, 1e9); g.profileStep(16); }},
     {"gpuprofile", [] { for (int s : {128, 256, 512}) { GpuSolver g(s, s * 5 / 8, 0.6, 0); SceneInit si = makeScene(SCENE_DAM, g.nx, g.ny, g.h); g.load(si.phi, si.u, si.v, 40); g.advance(20, 20, 1e9); g.profileStep(16); } }},
     {"gpuasyncall", [] { int g[][2] = { {96, 60}, {128, 80}, {192, 120}, {256, 160}, {384, 240}, {512, 320} };

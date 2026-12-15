@@ -79,7 +79,11 @@ static bool writePNG(const std::string& path, int w, int h, const std::vector<ui
 
 // ======================================================================= simulation thread
 enum Backend { BK_AUTO = 0, BK_CPU = 1, BK_GPU = 2 };
-struct SimControls { double tilt = 0, amp = 0, ratio = 1; Mouse mouse; bool running = true; };
+struct SimControls {
+  double tilt = 0, amp = 0, ratio = 1; Mouse mouse; bool running = true;
+  double stopAt = 0;   // > 0: stop computing at this simulated time (offline runs)
+  bool offline = false; // compute as fast as possible, not paced to real time
+};
 
 class SimThread {
  public:
@@ -88,6 +92,10 @@ class SimThread {
   SimControls ctl;
   bool resetPending = false; RunOptions resetOpt; int resetBackend = BK_AUTO; int resetGen = 0;
   std::atomic<bool> quit{ false };
+  // Offline runs queue seconds of GPU work, and any GL call of the UI thread would wait behind it.
+  // The UI asks for a preview (previewReq); the simulation then stops queueing, and once its queue
+  // has drained it reports gpuIdle, the UI draws and clears previewReq.
+  std::atomic<bool> previewReq{ false }, gpuIdle{ true };
   // status (guarded by m)
   std::string error, backendName, gpuName, gpuWhy;
   bool gpuOk = false;
@@ -116,7 +124,10 @@ class SimThread {
     out.push_back(p);
     while (out.size() > 600) out.pop_front(); // UI stalled: drop oldest
   }
-  void setError(const std::string& e) { std::lock_guard<std::mutex> lk(m); error = e; }
+  void setError(const std::string& e) {
+    if (const char* lp = getenv("TP_LOG")) { if (FILE* fl = fopen(lp, "a")) { fprintf(fl, "ERROR %s\n", e.c_str()); fclose(fl); } }
+    std::lock_guard<std::mutex> lk(m); error = e;
+  }
 
   void doReset(const RunOptions& o, int backend) {
     G.reset(); G3.reset(); R.reset();
@@ -167,13 +178,18 @@ class SimThread {
     if (c.running) {
       if (wallStart < 0) wallStart = now - tKnown * 1000;
       const double wallT = (now - wallStart) / 1000;
-      while (G->pendingSnapshots() < 3) {
+      const int maxPending = c.offline ? 2 : 3;
+      while (!(c.offline && previewReq) && G->pendingSnapshots() < maxPending) {
         const double target = nextFrame * frameDt;
-        if (target > wallT + 0.1) break; // never more than 0.1 s ahead of real time
-        int n = (int)std::ceil(frameDt / dtEst * 1.15) + 1;
+        if (c.stopAt > 0 && target > c.stopAt + 1e-9) break; // offline run complete
+        if (!c.offline && target > wallT + 0.1) break; // never more than 0.1 s ahead of real time
+        // Steps issued after the GPU reaches the target exit at once, so a generous count is cheap; a
+        // chunk that falls short of its target loses that frame, which an offline run must not do.
+        int n = c.offline ? (int)std::ceil(frameDt / dtEst * 2.0) + 4 : (int)std::ceil(frameDt / dtEst * 1.15) + 1;
         n = std::min(n, 400);
         G->advance(n, iters, target);
         G->requestSnapshot(target, nextFrame);
+        glFlush(); // submit now: the queue may then sit idle (offline preview), and unflushed commands never run
         nextFrame++;
       }
     } else wallStart = -1;
@@ -194,6 +210,7 @@ class SimThread {
       if (!std::isfinite(sn.umaxL) || sn.umaxL > 1e3) throw std::runtime_error("simulation diverged");
       emit(std::move(f));
     }
+    gpuIdle = G->pendingSnapshots() == 0; // the snapshot ends each chunk, so none pending = no GPU work queued
     if (c.running && wallStart >= 0) { // keep the real-time clock honest when slower than real time
       const double wallT = (wallMs() - wallStart) / 1000;
       if (wallT > tKnown + 0.3) wallStart = wallMs() - (tKnown + 0.3) * 1000;
@@ -226,7 +243,10 @@ class SimThread {
         else if (G3) gpuAdvance(G3.get(), c, [&](const GpuSnapshot& sn, const Stats& st) {
           return buildFrame3D(sn.f, *G3, sn.t, st, gpuStepMs, c.tilt, c.amp * std::sin(sn.phase)); });
         else if (R) {
+          gpuIdle = true; // the CPU back end queues no GPU work
           if (!c.running) { R->pauseClock(); Sleep(15); continue; }
+          if (c.stopAt > 0 && R->sim->t >= c.stopAt - 1e-9) { Sleep(15); continue; } // offline run complete
+          R->speedCap = c.offline ? 1e9 : 1;
           R->tilt = c.tilt; R->sloshAmp = c.amp; R->sloshRatio = c.ratio; R->sim->mouse = c.mouse;
           bool any = false;
           R->advance(30, [&](Frame&& f) { any = true; emit(std::move(f)); });
@@ -470,17 +490,25 @@ class Renderer {
 // ======================================================================= UI
 enum {
   ID_SCENE = 101, ID_LIQUID, ID_GRID, ID_BACKEND, ID_RESET, ID_RUN, ID_TILT, ID_AMP, ID_FREQ, ID_VIEW, ID_DYE, ID_SCALE,
-  ID_LIQUID2 = 140,
+  ID_LIQUID2 = 140, ID_LENGTH, ID_PROGRESS,
   ID_STATS = 113, ID_LEGEND, ID_LIVE, ID_REPLAY, ID_PSPEED, ID_TIMELINE, ID_TLABEL, ID_STATUS, ID_TILTV, ID_AMPV, ID_FREQV, ID_DYEV, ID_SCALEV,
 };
 // 2D grids first, then 3D tanks (0.6 m wide; depth = nz*h). The "deep" tanks are 0.3 m deep so the
 // flow across the depth is plainly visible; the "slim" ones are the original 0.15 m tank.
 static const int GRIDS[][3] = { {96, 60, 1}, {128, 80, 1}, {192, 120, 1}, {256, 160, 1}, {384, 240, 1}, {512, 320, 1},
-  {48, 30, 24}, {64, 40, 32}, {96, 60, 48}, {64, 40, 16}, {96, 60, 24}, {128, 80, 32} };
+  {48, 30, 24}, {64, 40, 32}, {96, 60, 48}, {64, 40, 16}, {96, 60, 24}, {128, 80, 32},
+  {768, 480, 1}, {112, 70, 56}, {128, 80, 64}, {160, 100, 80} };
 static const wchar_t* GRID_NAMES[] = { L"96 \u00D7 60 (fast)", L"128 \u00D7 80", L"192 \u00D7 120", L"256 \u00D7 160", L"384 \u00D7 240", L"512 \u00D7 320 (slow)",
   L"3D deep 48\u00D730\u00D724 (interactive)", L"3D deep 64\u00D740\u00D732 (fine)", L"3D deep 96\u00D760\u00D748 (very fine, replay)",
-  L"3D slim 64\u00D740\u00D716", L"3D slim 96\u00D760\u00D724 (replay)", L"3D slim 128\u00D780\u00D732 (replay)" };
+  L"3D slim 64\u00D740\u00D716", L"3D slim 96\u00D760\u00D724 (replay)", L"3D slim 128\u00D780\u00D732 (replay)",
+  L"2D 768 \u00D7 480 (offline)", L"3D deep 112\u00D770\u00D756 (offline)", L"3D deep 128\u00D780\u00D764 (offline)",
+  L"3D deep 160\u00D7100\u00D780 (offline, large GPU)" };
+// Offline grids are too slow to watch live: the run is computed without interaction for the chosen
+// length, with a progress bar, and then played back.
+static const bool GRID_OFFLINE[] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1 };
+static const double OFFLINE_LENGTHS[] = { 1, 2, 3, 5, 8 };
 static const int NUM_GRIDS = (int)(sizeof(GRIDS) / sizeof(GRIDS[0])), GRID_3D_DEFAULT = 6;
+static_assert(sizeof(GRID_OFFLINE) / sizeof(GRID_OFFLINE[0]) == sizeof(GRIDS) / sizeof(GRIDS[0]), "one flag per grid");
 static const COLORREF C_BG = RGB(22, 24, 28), C_PANEL = RGB(30, 33, 38), C_TEXT = RGB(225, 228, 233), C_MUTE = RGB(150, 157, 167);
 
 struct App {
@@ -494,6 +522,8 @@ struct App {
   std::vector<FramePtr> frames; FramePtr live; size_t memBytes = 0;
   bool replay = false, playing = false, running = true, dirty = true; double playT = 0, playSpeed = 1;
   int view3 = 0; double dye = 0.35, scale = 0.8; Cam cam; bool camIs3D = false; int gen = 0;
+  // offline run: computed without interaction to offlineT, then played back
+  bool offline = false, offlineDone = false; double offlineT = 3, offlineWall0 = 0, lastPreview = 0, lastProgressWall = 0;
   double rateT = 0, rateWall = 0, rate = 0; double lastStatsUi = 0, lastWall = 0;
   float legend[3] = { 0, 0, 1 }; int legendMode = 0;
   // drag
@@ -544,7 +574,8 @@ struct App {
     add(WC_STATICW, L"Two-phase flow tank", 0, 1001, fontBold);
     add(WC_STATICW, L"Incompressible Navier\u2013Stokes with sharp interfaces and surface tension: one or two liquids + air, as a 2D section or a full 3D tank.", 0, 1002, fontSmall);
     add(WC_STATICW, L"Scenario", 0, 1003);
-    combo(ID_SCENE, { L"Dam break", L"Double dam break", L"Drop impact", L"Rising air bubbles", L"Resonant sloshing", L"Still pool (stir it)", L"Corner dam break (3D)" }, 0);
+    combo(ID_SCENE, { L"Dam break", L"Double dam break", L"Drop impact", L"Rising air bubbles", L"Resonant sloshing", L"Still pool (stir it)", L"Corner dam break (3D)",
+                      L"Heavy layer on top (Rayleigh\u2013Taylor)", L"Rising oil blob" }, 0);
     add(WC_STATICW, L"Liquid", 0, 1004);
     combo(ID_LIQUID, { L"Water (20 °C)", L"Light oil", L"Glycerol (20 °C)" }, 0);
     add(WC_STATICW, L"2nd liquid", 0, 1017);
@@ -555,6 +586,8 @@ struct App {
       SendMessageW(h, CB_SETCURSEL, 1, 0); }
     add(WC_STATICW, L"Solver", 0, 1006);
     combo(ID_BACKEND, { L"Auto (CPU small, GPU large)", L"CPU — OpenMP + AVX2", L"GPU — OpenGL compute" }, 0);
+    add(WC_STATICW, L"Length", 0, 1018);
+    combo(ID_LENGTH, { L"1 s (offline grids)", L"2 s (offline grids)", L"3 s (offline grids)", L"5 s (offline grids)", L"8 s (offline grids)" }, 2);
     add(WC_BUTTONW, L"Restart simulation", BS_PUSHBUTTON | WS_TABSTOP, ID_RESET);
     add(WC_BUTTONW, L"Pause", BS_PUSHBUTTON | WS_TABSTOP, ID_RUN);
     add(WC_STATICW, L"TANK MOTION", 0, 1007, fontSmall);
@@ -574,6 +607,7 @@ struct App {
     add(WC_BUTTONW, L"▶ Replay", BS_PUSHBUTTON, ID_REPLAY);
     combo(ID_PSPEED, { L"0.25×", L"0.5×", L"1×" }, 2);
     slider(ID_TIMELINE, 0, 1000, 0);
+    { HWND pb = add(PROGRESS_CLASSW, L"", PBS_SMOOTH, ID_PROGRESS); SendMessageW(pb, PBM_SETRANGE32, 0, 1000); ShowWindow(pb, SW_HIDE); }
     add(WC_STATICW, L"t = 0.000 s", SS_RIGHT, ID_TLABEL, fontMono);
     add(WC_STATICW, L"", 0, ID_STATUS, fontSmall);
     syncLabels();
@@ -593,7 +627,7 @@ struct App {
     };
     auto full = [&](int id, int h) { MoveWindow(get(id), x0, y, cw, h, TRUE); y += h + S(6); };
     full(1001, S(22)); full(1002, S(46)); y += S(4);
-    row(1003, ID_SCENE, 0, S(300)); row(1004, ID_LIQUID, 0, S(300)); row(1017, ID_LIQUID2, 0, S(300)); row(1005, ID_GRID, 0, S(300)); row(1006, ID_BACKEND, 0, S(300));
+    row(1003, ID_SCENE, 0, S(300)); row(1004, ID_LIQUID, 0, S(300)); row(1017, ID_LIQUID2, 0, S(300)); row(1005, ID_GRID, 0, S(300)); row(1006, ID_BACKEND, 0, S(300)); row(1018, ID_LENGTH, 0, S(300));
     MoveWindow(get(ID_RESET), x0, y, cw - S(96), S(28), TRUE); MoveWindow(get(ID_RUN), x0 + cw - S(88), y, S(88), S(28), TRUE); y += S(40);
     full(1007, S(16));
     row(1008, ID_TILT, ID_TILTV, S(26)); row(1009, ID_AMP, ID_AMPV, S(26)); row(1010, ID_FREQ, ID_FREQV, S(26));
@@ -610,6 +644,7 @@ struct App {
     MoveWindow(get(ID_PSPEED), bx, by + S(2), S(70), S(300), TRUE); bx += S(78);
     const int lab = S(170), stat = std::max(S(120), (W - PW) / 3);
     MoveWindow(get(ID_TIMELINE), bx, by + S(2), std::max(S(60), W - PW - bx - lab - stat - S(16)), S(26), TRUE);
+    MoveWindow(get(ID_PROGRESS), bx, by + S(6), std::max(S(60), W - PW - bx - lab - stat - S(16)), S(18), TRUE);
     MoveWindow(get(ID_TLABEL), W - PW - lab - stat - S(10), by + S(6), lab, S(20), TRUE);
     MoveWindow(get(ID_STATUS), W - PW - stat - S(4), by - S(2), stat, S(36), TRUE);
     dirty = true;
@@ -627,12 +662,17 @@ struct App {
     std::lock_guard<std::mutex> lk(sim.m);
     sim.ctl.tilt = pos(ID_TILT) * 0.5 * PI / 180; sim.ctl.amp = pos(ID_AMP) * 0.5e-3; sim.ctl.ratio = pos(ID_FREQ) * 0.01;
     sim.ctl.running = running;
+    sim.ctl.stopAt = offline ? offlineT : 0; sim.ctl.offline = offline;
   }
   void reset() {
     const int scene = sel(ID_SCENE);
     // a 3D-only scenario on a 2D grid would just be a slice: move to the interactive 3D tank
     if (scene == SCENE_CORNER && GRIDS[std::max(0, sel(ID_GRID))][2] == 1) SendMessageW(get(ID_GRID), CB_SETCURSEL, GRID_3D_DEFAULT, 0);
+    // scenarios that need a second liquid get a sensible default if none is chosen
+    if (sceneNeedsLiquid2(scene) && sel(ID_LIQUID2) <= 0) SendMessageW(get(ID_LIQUID2), CB_SETCURSEL, scene == SCENE_FINGERS ? 3 : 1, 0);
     const int gi = std::max(0, sel(ID_GRID));
+    offline = GRID_OFFLINE[gi]; offlineDone = false; offlineWall0 = lastProgressWall = wallMs(); lastPreview = 0; sim.previewReq = false;
+    offlineT = OFFLINE_LENGTHS[std::max(0, std::min(4, sel(ID_LENGTH)))];
     { const bool is3D = GRIDS[gi][2] > 1; if (is3D != camIs3D) { cam = defaultCam(is3D); camIs3D = is3D; } }
     if (scene == SCENE_SLOSH) { setPos(ID_AMP, sel(ID_LIQUID2) > 0 ? 20 : 24); setPos(ID_FREQ, 100); } else setPos(ID_AMP, 0);
     if (sel(ID_LIQUID2) > 0) SendMessageW(get(ID_LIQUID), CB_SETCURSEL, 0, 0); // liquid 1 is water in two-liquid runs
@@ -640,10 +680,21 @@ struct App {
     syncLabels();
     frames.clear(); live.reset(); memBytes = 0; replay = false; playing = false; rate = 0; rateWall = 0;
     gen++;
-    RunOptions o; o.nx = GRIDS[gi][0]; o.ny = GRIDS[gi][1]; o.nz = GRIDS[gi][2]; o.liquid2 = sel(ID_LIQUID2) - 1; o.scene = scene; o.liquid = std::max(0, sel(ID_LIQUID));
+    RunOptions o; o.nx = GRIDS[gi][0]; o.ny = GRIDS[gi][1]; o.nz = GRIDS[gi][2];
+    if (const char* gd = getenv("TP_GRID_DIMS")) sscanf(gd, "%d,%d,%d", &o.nx, &o.ny, &o.nz); // testing: override the grid
+    o.liquid2 = sel(ID_LIQUID2) - 1; o.scene = scene; o.liquid = std::max(0, sel(ID_LIQUID));
     sendControls();
     sim.requestReset(o, std::max(0, sel(ID_BACKEND)), gen);
-    setModeButtons(); dirty = true;
+    setModeButtons(); updateLock(); dirty = true;
+  }
+  // While an offline run computes, the run cannot be touched: no stirring, no tank motion, no replay.
+  void updateLock() {
+    const bool computing = offline && !offlineDone;
+    for (int id : { ID_TILT, ID_AMP, ID_FREQ }) EnableWindow(get(id), !offline);
+    EnableWindow(get(ID_LENGTH), offline);
+    for (int id : { ID_LIVE, ID_REPLAY, ID_PSPEED }) EnableWindow(get(id), !computing);
+    ShowWindow(get(ID_TIMELINE), computing ? SW_HIDE : SW_SHOW);
+    ShowWindow(get(ID_PROGRESS), computing ? SW_SHOW : SW_HIDE);
   }
   void setModeButtons() {
     SetWindowTextW(get(ID_REPLAY), replay && playing ? L"❚❚ Pause" : L"▶ Replay");
@@ -652,7 +703,7 @@ struct App {
 
   void onCommand(int id, int code) {
     switch (id) {
-      case ID_SCENE: case ID_LIQUID: case ID_LIQUID2: case ID_GRID: case ID_BACKEND: if (code == CBN_SELCHANGE) reset(); break;
+      case ID_SCENE: case ID_LIQUID: case ID_LIQUID2: case ID_GRID: case ID_BACKEND: case ID_LENGTH: if (code == CBN_SELCHANGE) reset(); break;
       case ID_RESET: reset(); break;
       case ID_RUN: running = !running; SetWindowTextW(get(ID_RUN), running ? L"Pause" : L"Run"); sendControls(); break;
       case ID_VIEW: if (code == CBN_SELCHANGE) { view3 = sel(ID_VIEW); InvalidateRect(get(ID_LEGEND), nullptr, TRUE); dirty = true; } break;
@@ -708,7 +759,7 @@ struct App {
     switch (msg) {
       case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: {
         SetFocus(view); SetCapture(view);
-        if (msg != WM_LBUTTONDOWN || (wp & MK_SHIFT)) { drag = DRAG_ORBIT; dx0 = mx; dy0 = my; return 0; }
+        if (msg != WM_LBUTTONDOWN || (wp & MK_SHIFT) || offline) { drag = DRAG_ORBIT; dx0 = mx; dy0 = my; return 0; }
         double x, y; if (!pick(mx, my, x, y)) return 0;
         drag = DRAG_STIR; stirX = x; stirY = y; stirVx = stirVy = 0; stirT = wallMs();
         sendMouse(true, x, y, 0, 0); return 0;
@@ -832,8 +883,10 @@ struct App {
     for (auto& f : in) {
       live = f; dirty = !replay || dirty;
       if (f->record) {
-        frames.push_back(f); memBytes += f->bytes();
-        while (memBytes > 1500e6 && frames.size() > 2) { memBytes -= frames.front()->bytes(); frames.erase(frames.begin()); }
+        frames.push_back(f); memBytes += f->bytes(); lastProgressWall = wallMs();
+        // live runs keep the last 1.5 GB of frames; an offline run must keep all of its frames
+        const double cap = offline ? 8e9 : 1.5e9;
+        while (memBytes > cap && frames.size() > 2) { memBytes -= frames.front()->bytes(); frames.erase(frames.begin()); }
       }
       const double now = wallMs();
       if (now - rateWall > 1000) { if (rateWall > 0) rate = (f->t - rateT) / ((now - rateWall) / 1000); rateT = f->t; rateWall = now; }
@@ -856,6 +909,11 @@ struct App {
         dirty = true;
       }
     }
+    if (offline && !offlineDone && !frames.empty() && frames.back()->t >= offlineT - 1e-6) {
+      offlineDone = true; updateLock();
+      if (recDir.empty()) { replay = true; playing = true; playT = frames.front()->t; setModeButtons(); } // play it back
+      dirty = true;
+    }
     if (replay && playing && !frames.empty()) {
       playT += wdt * playSpeed;
       if (playT >= frames.back()->t) { playT = frames.back()->t; playing = false; setModeButtons(); }
@@ -871,20 +929,42 @@ struct App {
       if (playT <= fa->t) alpha = 0;
     }
     if (fa) {
-      wchar_t b[128];
+      wchar_t b[512];
       swprintf_s(b, L"t = %.3f s%s", replay ? playT : fa->t, replay ? L"" : L" (live)"); setText(ID_TLABEL, b);
       std::string err; { std::lock_guard<std::mutex> lk(sim.m); err = sim.error; }
       if (err.empty()) {
         if (!replay) swprintf_s(b, L"computing… %.2f× real time. Replay plays the recorded frames at true speed.", rate);
         else swprintf_s(b, L"replay %.2g× · %zu frames at 30 fps of simulated time", playSpeed, frames.size());
-        setText(ID_STATUS, b);
-      }
+        if (offline && !offlineDone) {
+          const double tDone = frames.empty() ? 0 : frames.back()->t, el = (now - offlineWall0) / 1000;
+          const double left = tDone > 0.02 ? el * (offlineT - tDone) / tDone : -1;
+          wchar_t eta[48];
+          if (left < 0) wcscpy_s(eta, L"estimating time left");
+          else if (left < 90) swprintf_s(eta, L"about %.0f s left", left);
+          else swprintf_s(eta, L"about %.0f min left", left / 60);
+          swprintf_s(b, L"offline run: %.2f of %.0f s computed (%.0f %%), %s. Playback starts when it is done.", tDone, offlineT, 100 * tDone / offlineT, eta);
+          if (running && now - lastProgressWall > 45000) // no frame for 45 s: almost always the solver's memory outside the GPU
+            wcscpy_s(b, L"offline run: no progress for 45 s. The GPU is probably short of memory (other programs use it) and the "
+                        L"solver ended up in slow shared memory. Close GPU-heavy programs and press Restart, or pick a smaller grid.");
+          SendMessageW(get(ID_PROGRESS), PBM_SETPOS, (WPARAM)std::lround(1000 * std::min(1.0, tDone / offlineT)), 0);
+        }
+        setText(ID_STATUS, b);      }
       if (!frames.empty() && GetCapture() != get(ID_TIMELINE)) {
         const double t0 = frames.front()->t, t1 = frames.back()->t, t = replay ? playT : t1;
         setPos(ID_TIMELINE, t1 > t0 ? (int)std::lround(1000 * (t - t0) / (t1 - t0)) : 1000);
       }
     }
+    // While an offline run computes, draw a preview every 1.5 s, and only once the simulation has
+    // drained its GPU queue (see SimThread::previewReq): the UI thread never waits on the GPU.
+    if (!shotPath.empty() && !shotDone && now - startWall > shotAfter * 1000) dirty = true; // a screenshot needs a fresh frame
+    const bool gated = offline && !offlineDone && !recStarted;
+    if (gated) {
+      if (!sim.previewReq && now - lastPreview >= 1500) sim.previewReq = true;
+      if (!(sim.previewReq && sim.gpuIdle)) { Sleep(4); return; }
+      if (!(fa && dirty && glOk)) { sim.previewReq = false; lastPreview = now; Sleep(4); return; }
+    }
     if (!(fa && dirty && glOk)) { Sleep(4); return; }
+    lastPreview = now;
     dirty = false;
     RECT rc; GetClientRect(view, &rc); const int w = std::max(1L, rc.right), h = std::max(1L, rc.bottom);
     wglMakeCurrent(viewDC, this->rc);
@@ -904,6 +984,7 @@ struct App {
     }
     R.present(w, h);
     SwapBuffers(viewDC);
+    if (gated) { glFinish(); sim.previewReq = false; } // let the simulation queue work again
     if (recStarted && !recDir.empty()) {
       std::vector<uint8_t> rgb = R.readOut();
       char name[64]; sprintf_s(name, "\\f%04d.ppm", recK);
@@ -971,11 +1052,11 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-  INITCOMMONCONTROLSEX icc = { sizeof icc, ICC_BAR_CLASSES | ICC_STANDARD_CLASSES }; InitCommonControlsEx(&icc);
+  INITCOMMONCONTROLSEX icc = { sizeof icc, ICC_BAR_CLASSES | ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS }; InitCommonControlsEx(&icc);
   App app; gApp = &app; app.inst = inst;
   // command line: --scene N --grid N --backend auto|cpu|gpu --view N --screenshot file.png --after seconds --tilt deg
   int argc = 0; LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-  int optScene = SCENE_CORNER, optGrid = GRID_3D_DEFAULT, optBackend = 0, optView = 0; double optTilt = 0, optYaw = -1e9, optPitch = -1e9; int optLiquid2 = -1;
+  double optLength = 3; int optScene = SCENE_CORNER, optGrid = GRID_3D_DEFAULT, optBackend = 0, optView = 0; double optTilt = 0, optYaw = -1e9, optPitch = -1e9; int optLiquid2 = -1;
   for (int i = 1; i + 1 < argc; i++) {
     std::wstring k = argv[i], v = argv[i + 1];
     auto num = [&] { return _wtof(v.c_str()); };
@@ -995,6 +1076,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     else if (k == L"--fps") { app.recFps = num(); i++; }
     else if (k == L"--orbit") { app.recOrbit = num(); i++; }
     else if (k == L"--rscale") { app.recScale = num(); i++; }
+    else if (k == L"--length") { optLength = num(); i++; }
   }
   LocalFree(argv);
 
@@ -1012,6 +1094,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
   app.createControls();
   SendMessageW(app.get(ID_SCENE), CB_SETCURSEL, optScene, 0);
   SendMessageW(app.get(ID_GRID), CB_SETCURSEL, std::max(0, std::min(NUM_GRIDS - 1, optGrid)), 0);
+  { int li = 0; for (int k = 0; k < 5; k++) if (std::fabs(OFFLINE_LENGTHS[k] - optLength) < std::fabs(OFFLINE_LENGTHS[li] - optLength)) li = k;
+    SendMessageW(app.get(ID_LENGTH), CB_SETCURSEL, li, 0); }
   SendMessageW(app.get(ID_BACKEND), CB_SETCURSEL, optBackend, 0);
   SendMessageW(app.get(ID_LIQUID2), CB_SETCURSEL, optLiquid2 + 1, 0);
   SendMessageW(app.get(ID_VIEW), CB_SETCURSEL, optView, 0); app.view3 = optView;

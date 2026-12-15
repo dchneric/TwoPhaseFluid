@@ -129,6 +129,36 @@ static void laplaceMP(int nx, int ny, int nz, int l2) {
   logf("[3-phase Laplace %dx%dx%d, %s] liquid-2 drop R=5 cm in water, g=0: dp = %.4f Pa vs %s sigma_wo/R = %.4f Pa (err %.2f %%), spurious |u|max = %.2e m/s, volume drift %.3f %% / %.3f %%",
        nx, ny, nz, LIQUIDS2[l2].key, dp, nz == 1 ? "" : "2", exact, 100 * (dp - exact) / exact, S.maxVelocityAll(), 100 * S.stats.volDrift, 100 * S.volDrift2);
 }
+// Rayleigh-Taylor: a heavy liquid-2 layer (h2 = 8 cm) on water (h1 = 10 cm), air above, 2D section.
+// One mode, interface y = h1 + a0 cos(kx) with k = 8 pi / W (wavelength 15 cm), from rest. Linear
+// theory for layers between rigid walls (the free surface above sees exp(-k h2) = 3 % of the motion):
+//   gamma^2 = (g k (rho2 - rho1) - sigma k^3) / (rho1 coth(k h1) + rho2 coth(k h2)),  a(t) = a0 cosh(gamma t).
+// The growth rate is fitted from acosh(a/a0) = gamma t while k a < 0.25 (the linear regime).
+static void rtMP(int nx, int ny, double a0 = 0.0005, double kaMax = 0.25) {
+  if (const char* e = getenv("TP_RT")) sscanf(e, "%lf,%lf", &a0, &kaMax); // overrides: initial amplitude, end of the fit
+  GpuSolver3D S(nx, ny, 1, 0.6, 0, 2); // water + fluorinated oil
+  const double h1 = 0.10, h2 = 0.08, k = 8 * PI / S.W;
+  auto eta = [&](double x) { return h1 + a0 * std::cos(k * x); };
+  S.load(field3mp(nx, ny, 1, S.h, [&](double x, double y, double) { return y - eta(x); },
+                                 [&](double x, double y, double) { return std::max(eta(x) - y, y - (h1 + h2)); }));
+  const double r1 = S.rhoL, r2 = S.rhoO;
+  const double g2 = (S.g * k * (r2 - r1) - S.sigWO * k * k * k) / (r1 / std::tanh(k * h1) + r2 / std::tanh(k * h2));
+  const double gDeep = std::sqrt(S.g * k * (r2 - r1) / (r1 + r2) - S.sigWO * k * k * k / (r1 + r2)), gTh = std::sqrt(g2);
+  const int i1 = (int)std::lround(PI / k / S.h - 0.5); // cell whose centre is nearest x = wavelength / 2
+  HostFields F;
+  auto height = [&](int i) { for (int j = 0; j < ny - 1; j++) { double p0 = F.phi[i + (size_t)nx * j], p1 = F.phi[i + (size_t)nx * (j + 1)]; if (p0 < 0 && p1 >= 0) return (j + 0.5 + p0 / (p0 - p1)) * S.h; } return std::nan(""); };
+  auto amp = [&] { S.download(F); return 0.5 * (height(0) - height(i1)); };
+  const double A0 = amp();
+  double sxx = 0, sxy = 0; int n = 0; double lastA = A0;
+  run3(S, 0.6, [&] {
+    if (lastA > kaMax / k) return;
+    const double A = amp(); lastA = A;
+    if (A > 2 * A0 && A < kaMax / k) { const double y = std::acosh(A / A0); sxx += S.t * S.t; sxy += S.t * y; n++; }
+  });
+  const double gSim = n > 2 ? sxy / sxx : std::nan("");
+  logf("[3-phase Rayleigh-Taylor %dx%d section, fluoro on water, a0 %.2f mm, fit to ka %.2f] wavelength 15 cm (%.0f cells): growth rate %.3f 1/s vs linear theory %.3f 1/s (err %.2f %%; deep-layer value %.3f), %d samples, volume drift %.3f %% / %.3f %%",
+       nx, ny, a0 * 1e3, kaMax, 2 * PI / k / S.h, gSim, gTh, 100 * (gSim - gTh) / gTh, gDeep, n, 100 * S.stats.volDrift, 100 * S.volDrift2);
+}
 static void benchMP(int nx, int ny, int nz, int l2, int scene, double simSeconds) {
   GpuSolver3D G(nx, ny, nz, 0.6, 0, l2);
   G.load(makeScene3D(scene, nx, ny, nz, G.h, l2));

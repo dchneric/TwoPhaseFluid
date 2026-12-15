@@ -111,10 +111,13 @@ template <class F> inline double psum(int n, int work, F&& f) {
 }
 
 // ------------------------------------------------------------------ scenes
-enum SceneId { SCENE_DAM, SCENE_DOUBLE, SCENE_DROP, SCENE_BUBBLES, SCENE_SLOSH, SCENE_POOL, SCENE_CORNER, NUM_SCENES };
+// SCENE_FINGERS and SCENE_PLUME need a second liquid (they are defined in makeScene3D only).
+enum SceneId { SCENE_DAM, SCENE_DOUBLE, SCENE_DROP, SCENE_BUBBLES, SCENE_SLOSH, SCENE_POOL, SCENE_CORNER, SCENE_FINGERS, SCENE_PLUME, NUM_SCENES };
 static const char* SCENE_NAMES[NUM_SCENES] = {
-  "Dam break", "Double dam break", "Drop impact", "Rising air bubbles", "Resonant sloshing", "Still pool (stir it)", "Corner dam break (3D)" };
-static const char* SCENE_KEYS[NUM_SCENES] = { "dam", "double", "drop", "bubbles", "slosh", "pool", "corner" };
+  "Dam break", "Double dam break", "Drop impact", "Rising air bubbles", "Resonant sloshing", "Still pool (stir it)", "Corner dam break (3D)",
+  "Heavy layer on top (Rayleigh-Taylor)", "Rising oil blob" };
+static const char* SCENE_KEYS[NUM_SCENES] = { "dam", "double", "drop", "bubbles", "slosh", "pool", "corner", "fingers", "plume" };
+inline bool sceneNeedsLiquid2(int s) { return s == SCENE_FINGERS || s == SCENE_PLUME; }
 
 inline double sdBox(double x, double y, double x0, double y0, double x1, double y1) {
   double cx = 0.5 * (x0 + x1), cy = 0.5 * (y0 + y1), hx = 0.5 * (x1 - x0), hy = 0.5 * (y1 - y0);

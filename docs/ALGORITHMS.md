@@ -136,6 +136,13 @@ The method follows Losasso et al. [9]:
 - **Viscosity:** a smoothed mixture of the three phases.
 - **Volume:** each liquid has its own volume target, which accounts for outflow through the open top. The correction moves that liquid's boundary and, by the same amount in the other direction, the competing phase's; the projection then keeps the full correction.
 
+**Scenarios.** Every scenario has a two-liquid version (for example the dam
+break with a water column and an oil column, layered sloshing, an oil drop
+falling into water, oil droplets rising). Two exist only with two liquids:
+
+- **Heavy layer on top (Rayleigh–Taylor)** [16, 17]: the heavier liquid lies on the lighter one (10 cm lower layer, 5 cm upper layer, air above). The interface carries a small perturbation, a sum of wall-compatible modes cos(mπx/W) cos(nπz/D) (m = 2…9, n = 0…4 in 3D) with fixed pseudo-random weights and peaks of about 3 mm. The modes grow, and the heavy liquid falls through the light one in fingers. With fluorinated oil on water the Atwood number is 0.31 and the capillary cut-off wavelength 2π(σ/(Δρ g))^½ is 1.6 cm, so every mode the grid resolves is unstable.
+- **Rising oil blob:** a 5 cm-radius blob of the second liquid at the bottom of a 20 cm pool (or just under the surface if it is heavier than water). It rises, rolls up, and spreads under the free surface; mineral oil's spreading coefficient S = σ_wa − σ_oa − σ_wo = −7.2 mN/m is negative, so it gathers into a floating layer rather than a monolayer.
+
 ## 7. Rendering
 
 `shaders/raytrace.frag` is a fragment-shader ray tracer:
@@ -161,26 +168,45 @@ Run with `bin\Release\tests.exe [--gpu] <tests>`. h is the cell size.
 | Hydrostatic pool, 96 × 60, 1 s at rest: error of p(bottom) vs ρgh | 0.003 % | 0.003 % | 0.002 % |
 | Static drop R = 5 cm, g = 0, vs Laplace Δp = σ/R (96 × 60 / 192 × 120) | −0.06 / +0.28 % | −0.06 / +0.27 % | −0.06 / +0.24 % |
 | Standing wave vs ω² = (gk + σk³/ρ) tanh kd [12], period error (96 × 60 / 192 × 120) | 0.60 / 0.34 % | 0.60 / 0.34 % | 0.60 / 0.34 % |
-| Dam break, a × 2a column (a = 12 cm), 192 × 120: front Z = x/a at T = t√(2g/a) = 1, 2, 2.5 | 1.53, 2.62, 3.30 | 1.53, 2.62, 3.30 | 1.53, 2.62, 3.30 |
+| Dam break, a × 2a column (a = 15 cm; the app's Dam break scenario uses 12 cm), 192 × 120: front Z = x/a at T = t√(2g/a) = 1, 2, 2.5 | 1.53, 2.62, 3.30 | 1.53, 2.62, 3.30 | 1.53, 2.62, 3.30 |
 | Dam break, max divergence | 3e-4 1/s | 2.5e-4 1/s | 3.1e-4 1/s |
 
 The dam break is the set-up of Martin & Moyce [11], so the front positions can
 be compared with their measurements.
 
-**3D and three phases** (`--gpu hydro3,laplace3,wave3,dam3,mp,mpbench`):
+**3D and three phases** (`--gpu hydro3,laplace3,wave3,dam3,mp,mpbench,rt,mpnew`):
 
 | test | result |
 |---|---|
 | 3D hydrostatic, 64 × 40 × 16 | p error 0.004 %, max \|u\| 4e-6 m/s |
 | 3D static drop vs Δp = 2σ/R (64 × 40 × 16 / 96 × 60 × 24) | +0.34 % / +0.57 %, spurious currents 2.5 / 1.2 mm/s |
 | 3D standing wave, 64 × 40 × 16 (with front and back walls) | period 0.66 % above inviscid theory |
-| 3D dam break, full-depth column, 96 × 60 × 24 | Z = 1.52, 2.58, 3.25 at T = 1, 2, 2.5 (2D: 1.53, 2.62, 3.30; the side walls add drag), divergence 5e-4 1/s |
+| 3D dam break, full-depth column a = 15 cm, 96 × 60 × 24 | Z = 1.52, 2.58, 3.25 at T = 1, 2, 2.5 (2D: 1.53, 2.62, 3.30; the side walls add drag), divergence 5e-4 1/s |
 | Three-phase layered hydrostatics (oil floats, oil sinks, 2D section) | p error 0.004 / 0.003 / 0.002 %, max \|u\| ≤ 4e-6 m/s |
 | Oil drop in water, g = 0, vs 2σ_wo/R (3D) and σ_wo/R (2D section) | +0.76 % / +0.52 % |
 | Volume over 1–2 s of dam, slosh and drop runs | water within 0.07 %; liquid 2 within 0.03 % (layers, droplets) and −0.4 % (a 3-cell-radius sinking drop) |
+| Rayleigh–Taylor growth rate, fluorinated oil (8 cm) on water (10 cm), one mode of wavelength 15 cm, 2D section (`rt`, `rt512`) | 128 × 80: −6.4 %; 256 × 160: −3.3 %; 512 × 320: −3.5 % against linear theory (below) |
+| Rayleigh–Taylor and rising blob, 3D 48 × 30 × 24, 1.5 s (`mpnew`) | stable; water volume within 0.01 %; liquid 2 within 0.001 % (fingers) and +1.2 % (blob: the spreading layer becomes thinner than a cell) |
+
+**Rayleigh–Taylor test.** The interface starts at rest as y = h₁ + a₀ cos kx
+(a₀ = 0.5 mm, k = 2π / 15 cm). Linear theory for two layers between rigid
+walls [18] gives a(t) = a₀ cosh γt with
+
+γ² = (gk(ρ₂ − ρ₁) − σk³) / (ρ₁ coth kh₁ + ρ₂ coth kh₂),
+
+11.31 1/s here. The free surface above the heavy layer sees e^(−kh₂) = 3 % of
+the motion, and viscosity changes γ by about 0.03 %. The test fits
+acosh(a/a₀) = γt while ka < 0.25. The measured rate is low by 6.4 % at 32 cells
+per wavelength and 3.3 % at 64, but stays at 3.5 % at 128, and limiting the fit
+to ka < 0.08 or starting from a₀ = 0.2 mm changes it by less than 1 %. So the
+remaining 3–4 % is not resolution or nonlinearity; the likely cause is the
+numerical damping of the first-order semi-Lagrangian advection used next to
+interfaces (§ 2), which acts at the interface whatever the grid.
 
 Other tests and benchmarks: `scenes`, `profile`, `bench`, `mgbench`,
-`gpubench`, `gpuasync`, `gpuprofile`, `bench3`, `profile3`, `mpdrop`, `mpdam`.
+`gpubench`, `gpuasync`, `gpuprofile`, `bench3`, `profile3`, `mpdrop`, `mpdam`,
+`mpnew` (the two two-liquid-only scenarios), `benchoff` (offline grids) and
+`benchgrid` (any grid, from `TP_GRID="nx,ny,nz,liquid2,scene,seconds"`).
 Options: `--gpu`, `--mic` (the browser version's MIC(0) preconditioner, on the
 CPU), `--threads N`.
 
@@ -210,6 +236,25 @@ wall-clock time.
 | 3D slim 96 × 60 × 24 | ~0.05× RT |
 | 3D slim 128 × 80 × 32 | ~0.015× RT |
 | 2D section, two liquids, 128 × 80 | ~0.3–0.7× RT |
+| Offline 3D 112 × 70 × 56 (439 k cells), two liquids | ~0.015–0.02× RT |
+| Offline 3D 128 × 80 × 64 (655 k cells), one or two liquids | 0.4–0.8 s per step, ~0.005–0.008× RT |
+| Offline 3D 160 × 100 × 80 (1.28 M cells) | 0.7–1.2 s per step, ~0.003–0.005× RT |
+
+**Offline runs.** Grids this fine are computed without interaction for a set
+length of simulated time and then played back. Two details make that work:
+- **The UI thread never waits on the GPU.** The simulation keeps several seconds of work queued, and any GL call from the UI thread would wait behind it. The UI asks for a preview every 1.5 s; the simulation then stops queueing, lets its queue drain (each queued chunk ends with a fenced snapshot, so no snapshot pending means no work pending), and the UI draws and releases it. Each chunk is flushed when queued, since commands that are never flushed never run.
+- **No frame is lost.** A chunk is sized from the last time step; when the flow speeds up and the time step shrinks, a chunk can stop short of its frame time and that frame is not recorded. Steps issued after the GPU reaches the target exit at once, so offline chunks get twice the estimated steps plus 4.
+
+**GPU memory.** The solver keeps all fields in one storage buffer of about 63
+floats per cell (one liquid) or 87 (two liquids). It is allocated with
+immutable GPU-only storage (`glBufferStorage`). Even so, on this 4 GB card with
+2.8 GB taken by other programs, the driver placed the 229 MB buffer of a
+two-liquid 128 × 80 × 64 run in shared system memory every time in the app
+(sometimes in the test driver too, where a step then took 18 s instead of
+0.8 s). The 153 MB buffer at 112 × 70 × 56 and the 166 MB one-liquid buffer at
+128 × 80 × 64 went to video memory. The app reports a run that makes no
+progress for 45 s. Splitting the fields over several smaller buffers would
+lift this limit; the shaders currently address one buffer.
 
 - **The GPU pulls ahead from about 256 × 160 in 2D.** Below that, the fixed costs of round trips and dispatches on this entry-level card dominate, and the fine-level smoothing is bandwidth-bound. A stronger GPU would widen the gap.
 - **Real time is out of reach at fine grids on any back end.** The time step shrinks with h (CFL, and the capillary limit ∝ h^1.5), so the work per simulated second grows roughly as n^1.5. The app records frames and replays them at true speed.
@@ -220,6 +265,8 @@ wall-clock time.
 - **Iteration budget:** the GPU issues a CG iteration budget from recent counts. Rarely, a step during a sudden topology change does not converge; its divergence shows for one frame and the next projection removes it. In the 2D dam-break benchmark this happened in no steps up to 192 × 120 and in 1–8 of 470–940 steps on the larger grids.
 - **Open top:** liquid that splashes over the top of the tank leaves the simulation; the volume targets account for it.
 - **2D sections** are planar flows: bubbles and drops are cylinders through the depth.
+- **Interface damping:** growth rates at liquid–liquid interfaces come out 3–4 % low in the Rayleigh–Taylor test, independent of the grid (§ 8).
+- **GPU memory:** the largest offline grids need several hundred MB of free video memory in one block (§ 9).
 
 ## References
 
@@ -238,3 +285,6 @@ wall-clock time.
 13. M. Born and E. Wolf, *Principles of Optics*, 7th edition, Cambridge University Press, 1999.
 14. R. M. Pope and E. S. Fry, "Absorption spectrum (380–700 nm) of pure water. II. Integrating cavity measurements," *Applied Optics* 36(33), 8710–8723, 1997.
 15. K. Narkowicz, "ACES filmic tone mapping curve," blog post, 2016.
+16. Lord Rayleigh, "Investigation of the character of the equilibrium of an incompressible heavy fluid of variable density," *Proceedings of the London Mathematical Society* 14, 170–177, 1883.
+17. G. I. Taylor, "The instability of liquid surfaces when accelerated in a direction perpendicular to their planes. I," *Proceedings of the Royal Society of London A* 201(1065), 192–196, 1950.
+18. S. Chandrasekhar, *Hydrodynamic and Hydromagnetic Stability*, Clarendon Press, Oxford, 1961.
