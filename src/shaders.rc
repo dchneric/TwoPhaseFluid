@@ -1,0 +1,8 @@
+// GLSL sources embedded in the executables (see loadShaderSource in gl_context.cpp).
+// Paths are relative to the repository root, which build.cmd passes to rc with /i.
+SH_SOLVER_COMP    RCDATA "shaders\\solver.comp"
+SH_SOLVER3D_COMP  RCDATA "shaders\\solver3d.comp"
+SH_QUAD_VERT      RCDATA "shaders\\quad.vert"
+SH_UPSAMPLE_FRAG  RCDATA "shaders\\upsample.frag"
+SH_RAYTRACE_FRAG  RCDATA "shaders\\raytrace.frag"
+SH_SCIENCE_FRAG   RCDATA "shaders\\science.frag"

@@ -1,131 +1,174 @@
-# Two-phase flow tank
+# Two-Phase Flow Tank (C++ / OpenGL)
 
-Liquid and air sloshing in a glass tank, simulated from the incompressible
-Navier–Stokes equations with sharp interfaces and surface tension, and drawn
-with a physically based ray tracer. Every clip below plays at true speed: the
-solver records frames as it runs, and the clips replay them.
+An interactive Windows app that simulates liquid and air in a glass tank. It
+solves the incompressible Navier–Stokes equations with sharp interfaces and
+surface tension, in a 2D vertical section or a full 3D tank, with one liquid or
+two immiscible liquids plus air. A physically based ray tracer draws the tank.
+
+The solver runs on the CPU (OpenMP + AVX2) or entirely on the GPU (OpenGL 4.3
+compute shaders), with a multigrid-preconditioned pressure solve. It has no
+third-party dependencies: plain Win32 for the window and controls, and OpenGL
+with a built-in function loader. The shaders are compiled into the executable.
+
+## Gallery
+
+Every clip plays at true speed. The app records a frame every 1/30 s of
+simulated time as it runs, then replays the frames.
 
 | | |
 |---|---|
-| ![Corner dam break in a 3D tank](docs/media/corner3d.webp) | ![Drop impact in a 3D tank](docs/media/drop3d.webp) |
-| **Corner dam break (3D).** A water column in one corner collapses, runs diagonally across the floor and climbs the far corner. | **Drop impact (3D).** A 64 mm drop hits the pool and sends a circular ring wave across the tank. |
-| ![Water, mineral oil and air dam break](docs/media/oil_dam3d.webp) | ![Fluorinated oil drop sinking through water](docs/media/fluoro_drop3d.webp) |
-| **Water + mineral oil + air (3D).** Two immiscible liquids and air, each pair with its own surface tension. | **Fluorinated oil drop (3D).** A drop of heavy oil (ρ = 1917 kg/m³) falls into water and sinks to the bottom. |
-| ![Rising air bubbles](docs/media/bubbles3d.webp) | ![Oil layer sloshing on water, 2D section](docs/media/oil_slosh2d.webp) |
-| **Rising air bubbles (3D).** | **Resonant sloshing, water + oil (2D section).** The tank is shaken at its first sloshing frequency. |
-| ![Dam break, 2D section](docs/media/dam2d.webp) | ![Dam break vorticity](docs/media/vort2d.webp) |
-| **Dam break (2D section, 192 × 120),** rendered as a tank of fixed depth. | **The same run, vorticity view:** the raw solver field with the interface drawn on top. |
+| ![Corner dam break in a 3D tank](docs/gallery/corner3d.webp)<br>**Corner dam break** · 3D · a water column collapses diagonally and climbs the far corner | ![Drop impact in a 3D tank](docs/gallery/drop3d.webp)<br>**Drop impact** · 3D · a 64 mm drop sends a ring wave across the tank |
+| ![Water, mineral oil and air dam break](docs/gallery/oil_dam3d.webp)<br>**Water + mineral oil + air** · 3D · each pair of phases with its own surface tension | ![Fluorinated oil drop sinking through water](docs/gallery/fluoro_drop3d.webp)<br>**Fluorinated oil drop** · 3D · heavy oil falls into water, rolls up into a vortex ring and sinks |
+| ![Rising air bubbles](docs/gallery/bubbles3d.webp)<br>**Rising air bubbles** · 3D | ![Oil layer sloshing on water, 2D section](docs/gallery/oil_slosh2d.webp)<br>**Resonant sloshing, water + oil** · 2D section · shaken at the first sloshing frequency |
+| ![Dam break, 2D section](docs/gallery/dam2d.webp)<br>**Dam break** · 2D section, 192 × 120 · drawn as a tank of fixed depth | ![Dam break vorticity](docs/gallery/vort2d.webp)<br>**The same run, vorticity view** · raw solver field with the interface on top |
 
-There are two versions:
+## Features
 
-* **Browser version** (this folder: `index.html`, `solver.js`): a 2D vertical
-  section of the tank, rendered in 3D as that section extruded through a
-  fixed depth of 12 cm. Nothing to install.
-* **Native version** ([`native/`](native/README.md)): C++ with OpenMP + AVX2,
-  and OpenGL 4.3 compute shaders on the GPU, with a multigrid pressure solver.
-  It adds a full 3D tank and a second liquid (water + oil + air). All the clips
-  above come from it.
+- **Physics:** incompressible Navier–Stokes on a staggered grid; level-set interfaces with MacCormack advection and second-order re-initialisation; ghost-fluid pressure jumps for surface tension; variable viscosity; volume correction. Real fluid properties at 20 °C.
+- **2D and 3D:** 2D sections from 96 × 60 to 512 × 320 cells, and 3D tanks up to 128 × 80 × 32 (0.15 m or 0.3 m deep).
+- **Three phases:** water plus light mineral oil, silicone oil or fluorinated oil, plus air.
+- **Scenarios:** dam break, double dam break, drop impact, rising air bubbles, resonant sloshing, a still pool to stir, and a corner dam break in 3D. Tilt and shake the tank, or stir it with the mouse.
+- **Two back ends:** CPU (OpenMP threads, AVX2 kernels) and GPU (the whole time step in compute shaders, driven asynchronously). Both use a multigrid-preconditioned conjugate gradient whose iteration count does not grow with the grid.
+- **Rendering:** ray-traced glass and liquids with Fresnel reflection, refraction and total internal reflection, Beer–Lambert absorption, and soft shadows tinted by the liquid. Science views show vorticity, speed and pressure.
+- **Replay and recording:** the run is recorded as it computes and replays at true speed. From the command line the app can save screenshots or write every frame of a replay to disk.
+- **Validated:** hydrostatics, the Laplace pressure jump, standing-wave periods and the dam-break front, in 2D and 3D; see [docs/ALGORITHMS.md § 8](docs/ALGORITHMS.md#8-validation).
 
-The rest of this file documents the browser version.
+## Requirements
 
-## Run it
+- Windows 10 or 11 (x64), and a CPU with AVX2.
+- A GPU with OpenGL 4.3 for the GPU back end. 3D and two-liquid runs need it; 2D single-liquid runs can also use the CPU.
 
-The app is plain HTML and JavaScript with no build step. Serve the folder and
-open `index.html` in a desktop browser with WebGL2 (Chrome, Edge or Firefox):
+## Build
 
-```powershell
-python -m http.server 8791
+```
+build.cmd           # the app and the test driver
+build.cmd app       # the app only
+build.cmd tests     # the test driver only
 ```
 
-Then open <http://localhost:8791/>. Validation tests are at
+Outputs `bin\Release\TwoPhaseTank.exe` and `bin\Release\tests.exe`. Needs
+Visual Studio 2022 (or Build Tools) with the C++ desktop workload.
+
+A prebuilt `TwoPhaseTank.exe` is on the
+[Releases page](https://github.com/dchneric/TwoPhaseFluid/releases).
+
+## Controls
+
+**Panel:**
+
+| Control | Action |
+|---|---|
+| Scenario | Dam break, Double dam break, Drop impact, Rising air bubbles, Resonant sloshing, Still pool (stir it), Corner dam break (3D) |
+| Liquid | Water, light oil or glycerol, against air |
+| 2nd liquid | None, light mineral oil, silicone oil or fluorinated oil (the first liquid is then water) |
+| Grid | 2D sections, 96 × 60 to 512 × 320; 3D "deep" tanks (0.3 m: 48 × 30 × 24, 64 × 40 × 32, 96 × 60 × 48) and "slim" tanks (0.15 m: 64 × 40 × 16, 96 × 60 × 24, 128 × 80 × 32) |
+| Solver | *Auto* (CPU for 2D grids up to 128 × 80, GPU above), *CPU* or *GPU*. 3D and two-liquid runs always use the GPU |
+| Tilt, Shake | Rotate gravity in the tank frame; shake the tank sideways, at a frequency relative to its first sloshing mode f₁ |
+| View | Realistic (ray traced), Vorticity, Speed or Pressure (in 3D: the mid-depth slice) |
+| Dye, Render scale | Blue dye in the water; ray-tracer resolution relative to the window |
+| Live / Replay | Replay plays the recorded frames at 0.25×, 0.5× or 1× true speed; the slider scrubs |
+
+Changing the scenario, liquids, grid or solver restarts the run. The stats
+panel shows the back end, speed relative to real time, time step, CG
+iterations, peak speed, divergence, volume correction and kinetic energy.
+
+**Mouse and keys:**
+
+| Input | Action |
+|---|---|
+| Left-drag in the tank | Stir with a paddle (in 3D, a vertical cylinder through the full depth) |
+| Right-drag or Shift-drag, wheel | Orbit, zoom |
+| Double-click | Reset the view |
+| Space / R | Pause / restart |
+| 1 / 2 / 3 / 4 | Realistic / vorticity / speed / pressure view |
+
+**Command line:**
+
+| Option | Effect |
+|---|---|
+| `--scene dam\|double\|drop\|bubbles\|slosh\|pool\|corner` | Start scenario (default `corner`) |
+| `--grid 0..11` | Grid, in the menu's order: 0–5 are 2D, 6–11 are 3D (default 6) |
+| `--liquid2 0\|1\|2` | Second liquid: mineral, silicone, fluorinated |
+| `--backend auto\|cpu\|gpu`, `--view 0..3` | Solver and view |
+| `--tilt deg`, `--yaw rad`, `--pitch rad` | Tank tilt and camera angles |
+| `--screenshot out.png --after s` | Save the window after s seconds and exit |
+| `--record DIR --until T [--from T0] [--fps 20] [--orbit rad/s] [--rscale 0.5]` | Run to T, replay [T0, T] at true speed, write each frame to `DIR\fNNNN.ppm` while turning the camera, and exit. The gallery clips were made this way |
+
+## How it works
+
+The full description, with validation tables, performance measurements and
+references, is in [docs/ALGORITHMS.md](docs/ALGORITHMS.md). In short:
+
+- **Flow:** a staggered MAC grid; level-set interfaces advected by a limited MacCormack scheme and re-initialised with ENO2 and a sub-cell fix; a ghost-fluid Poisson equation that keeps density sharp and applies the surface-tension jump σκ; explicit variable viscosity; an adaptive time step limited by CFL, capillary, viscous and gravity conditions.
+- **Pressure:** conjugate gradient preconditioned by a multigrid V-cycle (cell-centred, re-discretised coarse operators scaled to match the restriction, damped Jacobi smoothing). It takes about 16–17 iterations per step whatever the 2D grid size, against 49–83 for the MIC(0) preconditioner it replaced.
+- **CPU:** OpenMP threads with AVX2 kernels for the vector operations and the smoother.
+- **GPU:** every stage of the time step is a compute kernel. The GPU computes its own time step and checks its own convergence, and frames come back through fenced asynchronous copies, so the CPU never waits on a round trip. The V-cycle is fused into about 10 dispatches per iteration.
+- **3D:** the same method on a 3D grid, with mean curvature and a 7-point operator.
+- **Three phases:** one level set per phase with the projection of Losasso et al., pair-wise surface tensions, and a per-liquid volume correction.
+- **Rendering:** a fragment-shader ray tracer that sphere-traces the level sets (upsampled in 2D, a volume texture in 3D), with Fresnel optics, refraction between any pair of media, Beer–Lambert absorption and ACES tone mapping.
+
+**Accuracy at a glance** (from [§ 8](docs/ALGORITHMS.md#8-validation)):
+
+| Test | 2D | 3D |
+|---|---|---|
+| Hydrostatic pressure at the bottom | 0.002 % | 0.004 % |
+| Laplace pressure jump of a static drop | −0.06 % … +0.27 % | +0.34 % … +0.57 % |
+| Standing-wave period vs linear theory | 0.34–0.60 % | 0.66 % |
+| Dam-break front, T = 1, 2, 2.5 | Z = 1.53, 2.62, 3.30 | Z = 1.52, 2.58, 3.25 |
+
+**Speed** on a Ryzen 5 3400G with a Radeon RX 550X: 2D 128 × 80 at about 0.3×
+real time, the 3D deep tank at 0.1–0.2×, fine grids much slower; Replay shows
+every run at true speed. See [§ 9](docs/ALGORITHMS.md#9-performance).
+
+## Credits
+
+The numerical methods come from the published work listed in
+[docs/ALGORITHMS.md § References](docs/ALGORITHMS.md#references):
+
+| Topic | References |
+|---|---|
+| Staggered grid | Harlow & Welch |
+| Level sets and re-initialisation | Osher & Sethian; Sussman, Smereka & Osher; du Chéné, Min & Gibou |
+| Advection | Selle, Fedkiw, Kim, Liu & Rossignac |
+| Sharp-interface pressure jump | Kang, Fedkiw & Liu; Gibou, Chen, Nguyen & Banerjee |
+| Surface tension time step | Brackbill, Kothe & Zemach |
+| Multiple liquids | Losasso, Shinar, Selle & Fedkiw |
+| Multigrid-preconditioned CG | Tatebe |
+| Validation | Martin & Moyce (dam break); Lamb (water waves) |
+| Optics and rendering | Born & Wolf; Pope & Fry (water absorption); Narkowicz's ACES fit |
+
+This project shares no code with those works.
+
+## Source layout
+
+| Folder or file | Contents |
+|---|---|
+| `src/app.cpp` | Win32 window and controls, simulation thread, renderer host, replay, screenshots and recording |
+| `src/common.h` | Fluid properties, scenarios, OpenMP helpers, diagnostics |
+| `src/solver.h`, `src/runner.h` | 2D back-end interface; time-stepping driver and recorded frames |
+| `src/cpu_solver.*`, `src/multigrid.h`, `src/simd.h` | CPU back end, CPU multigrid, AVX2 kernels |
+| `src/gpu_solver.*` | GPU 2D back end (host side) |
+| `src/gpu_solver3d.*` | GPU 3D and three-phase back end, 3D scenarios |
+| `src/gl_context.*` | OpenGL 4.3 loader, contexts, embedded shader loading |
+| `src/tests.cpp`, `src/tests3d.inc` | Validation tests and benchmarks (`tests.exe`) |
+| `src/app.rc`, `src/shaders.rc`, `src/app.manifest` | Resources: manifest and embedded shaders |
+| `shaders/solver.comp`, `shaders/solver3d.comp` | Compute kernels of the 2D and 3D solvers |
+| `shaders/raytrace.frag`, `upsample.frag`, `science.frag`, `quad.vert` | Ray tracer, level-set upsampling, science views |
+| `docs/` | [ALGORITHMS.md](docs/ALGORITHMS.md) and the gallery clips |
+| `web/` | Browser version (below) |
+
+## Browser version
+
+`web/` holds the first version of the project: the 2D single-liquid solver in
+plain JavaScript (`solver.js`, run in a Web Worker) with a WebGL2 ray tracer
+(`index.html`). It uses the same physics as the 2D C++ solver with a MIC(0)
+preconditioner, so it is about 4× slower at 128 × 80, and it has no 3D tank or
+second liquid. To run it, serve the folder and open it in a desktop browser
+with WebGL2:
+
+```
+python -m http.server 8791 --directory web
+```
+
+Then open <http://localhost:8791/>. Its validation suite is at
 <http://localhost:8791/tests.html>.
-
-* **Scenario, liquid, grid**: changing any of these restarts the run. 128 × 80
-  is interactive. 192 × 120 and 256 × 160 are more accurate but run well below
-  real time.
-* **Live / Replay**: the solver runs in a Web Worker, usually slower than real
-  time, and records a frame every 1/30 s of simulated time. **Replay** plays
-  those frames back at true speed, interpolating between frames. The slider
-  scrubs through them.
-* **Interaction**: left-drag inside the tank stirs the liquid with a paddle.
-  Right-drag (or Shift-drag) orbits the camera, the wheel zooms, and a
-  double-click resets the camera.
-* **Tank motion**: *Tilt* rotates gravity in the tank frame. *Shake* moves the
-  tank sideways as X(t) = A sin(ωt) and adds the fictitious force −Ẍ. The
-  frequency is set relative to the first sloshing mode f₁ from linear theory.
-* **Views**: *Realistic* is the ray-traced tank. *Vorticity*, *Speed* and
-  *Pressure* show the raw solver fields with the interface drawn on top.
-
-## Physics and numerics (`solver.js`)
-
-| Part | Method |
-|---|---|
-| Equations | ρ(φ)(∂u/∂t + u·∇u) = −∇p + ∇·[μ(φ)(∇u+∇uᵀ)] + ρg, ∇·u = 0, with the jump condition [p] = σκ at the interface |
-| Grid | Staggered MAC grid. Velocities live on cell faces; pressure and the level set φ live at cell centres |
-| Interface | Level set φ (φ < 0 is liquid), advected by MacCormack with the Selle et al. limiter |
-| Re-initialisation | Solves φ_τ + sgn(φ₀)(\|∇φ\| − 1) = 0 with ENO2 differences. A second-order sub-cell fix (du Chéné, Min & Gibou 2008) pins the zero level set to its quadratically interpolated position |
-| Mass | A global volume correction compensates the small level-set drift, about 10⁻³ % per step. Liquid that leaves through the open top is accounted for |
-| Pressure | Variable-coefficient Poisson equation with the ghost-fluid method (Kang, Fedkiw & Liu 2000). Density is sharp at the interface (no smearing), and the surface-tension jump σκ enters the right-hand side |
-| Linear solver | Conjugate gradient with a MIC(0) preconditioner and warm start. It converges until each cell's residual net outflow is below 1 µm/s |
-| Curvature | κ = ∇·(∇φ/\|∇φ\|) from central differences, shifted from the cell centre to the interface |
-| Viscosity | Full stress tensor with variable μ, explicit. No-slip walls and a stress-free open top |
-| Momentum transport | The liquid velocity is extrapolated 4 cells into the air (Gibou et al. 2007). The interface moves with it and its momentum is what gets advected. Near the interface, velocity uses first-order semi-Lagrangian advection |
-| Time step | Adaptive. Limited by advective CFL 0.8 on liquid velocities, the Brackbill capillary limit, explicit viscosity, gravity, and a hard limit of 3 cells per step for any velocity |
-| Boundaries | Closed glass walls and bottom. The top is open to the atmosphere (p = 0) |
-
-Fluid properties are SI values for 20 °C: water ρ = 998.2 kg/m³,
-μ = 1.002 mPa·s, σ = 72.8 mN/m; air ρ = 1.204 kg/m³, μ = 18.1 µPa·s.
-
-### Stabilisation you should know about
-
-* Faces with air on both sides have their speed capped at 4 × the peak liquid
-  speed. This only acts on one-cell-thin air jets that the grid cannot resolve,
-  such as air squeezed out under an impacting front. It has no effect in the
-  validation cases.
-* The liquid velocity extrapolation slightly changes the inertia of the air
-  next to the interface. This is the usual trade-off of sharp-interface
-  solvers, and the air carries about 1/800 of the liquid's momentum.
-
-## Validation (`tests.html`)
-
-These results were measured in this build. The tank is 0.6 m wide; h is the
-cell size.
-
-| Test | Result |
-|---|---|
-| Hydrostatic pool, 1 s at rest (96×60) | p at the bottom is within 0.003 % of ρgh. Spurious velocity ≤ 8 × 10⁻⁷ m/s |
-| Static drop R = 5 cm, g = 0 (Laplace law Δp = σ/R) | Δp error −0.06 % (96×60) and +0.28 % (192×120). Spurious currents ≈ 6–8 × 10⁻⁴ m/s |
-| Standing wave, depth 15 cm, amplitude 4 mm, vs linear theory ω² = (gk + σk³/ρ) tanh kd | Period error 0.60 % at h = 6.25 mm and 0.34 % at h = 3.1 mm. No amplitude growth over 3.3 periods |
-| Dam break, a × 2a water column (a = 15 cm), 192×120 | Front positions Z = x/a: 1.53, 2.62 and 3.30 at T = t√(2g/a) = 1, 2 and 2.5. Stable through the wall impact; peak liquid speed ≈ 5 m/s |
-| Every scenario, 2.5 s at 128×80 | Stable. Liquid volume conserved to round-off, except water that genuinely spills over the top |
-
-The dam break is the classic Martin & Moyce (1952) set-up, so you can compare
-the front positions with their published table.
-
-## Rendering (`index.html`)
-
-The renderer is a WebGL2 fragment-shader ray tracer. Each frame, the level set
-is upsampled 4× with Catmull–Rom interpolation (and blended in time during
-replay). Rays then sphere-trace the extruded surface. Optics follow physics:
-
-* Fresnel reflection, using exact dielectric equations, at the glass and at the
-  liquid surface
-* Snell refraction (n = 1.333 for water), including total internal reflection,
-  which gives the silvery look of the surface seen from below
-* Beer–Lambert absorption from pure-water coefficients, plus an optional blue
-  dye (the *Dye* slider), and a little single scattering
-* Soft shadows from the key light through the tank, tinted by the water, on a
-  tiled backdrop and bench, plus ACES tone mapping
-
-Because the flow is 2D, a bubble renders as a cylindrical air pocket that spans
-the tank depth, like a Hele-Shaw cell. This is the honest 3D reading of a 2D
-section.
-
-## Files
-
-* `solver.js`: the solver, scenes and a runner that sets the time step and
-  records frames. It is plain JavaScript and runs in a Worker or on the main
-  thread.
-* `index.html`: the UI, worker host, recorder and WebGL2 renderer.
-* `tests.html`: the validation suite, run in a Worker. Use `?t=` to pick tests:
-  `hydro`, `laplace`, `wave`, `dam`, `scenes` or `profile`.

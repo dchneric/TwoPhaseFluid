@@ -143,3 +143,9 @@ const char* glRendererString();
 // Compiles a shader program; on failure returns 0 and fills log.
 GLuint compileProgram(const std::string& vs, const std::string& fs, std::string* log);
 GLuint compileCompute(const std::string& cs, std::string* log);
+// GLSL source of shaders/<name> (e.g. "raytrace.frag"). The build embeds every shader in the
+// executable as an RCDATA resource named SH_<NAME> (dots become underscores), so a released exe
+// needs no files beside it. If extraDir is given, a file there wins (for editing shaders without
+// rebuilding); without the resource, shaders\ next to the exe or one folder up is searched.
+// Returns "" if the shader is found nowhere.
+std::string loadShaderSource(const std::string& name, const std::string& extraDir = "");

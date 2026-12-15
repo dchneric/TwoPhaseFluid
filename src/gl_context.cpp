@@ -1,5 +1,28 @@
 #include "gl_context.h"
+#include <cctype>
+#include <fstream>
 #include <mutex>
+#include <sstream>
+
+static std::string readWholeFile(const std::string& path) {
+  std::ifstream f(path, std::ios::binary); if (!f) return "";
+  std::stringstream ss; ss << f.rdbuf(); return ss.str();
+}
+
+std::string loadShaderSource(const std::string& name, const std::string& extraDir) {
+  if (!extraDir.empty()) { std::string s = readWholeFile(extraDir + "\\" + name); if (!s.empty()) return s; }
+  std::string res = "SH_";
+  for (char c : name) res += c == '.' ? '_' : (char)std::toupper((unsigned char)c);
+  if (HRSRC r = FindResourceA(nullptr, res.c_str(), MAKEINTRESOURCEA(10) /* RT_RCDATA */))
+    if (HGLOBAL g = LoadResource(nullptr, r))
+      if (const char* p = (const char*)LockResource(g)) return std::string(p, SizeofResource(nullptr, r));
+  char buf[MAX_PATH]; GetModuleFileNameA(nullptr, buf, MAX_PATH);
+  std::string e(buf); size_t k = e.find_last_of("\\/"); e = k == std::string::npos ? "." : e.substr(0, k);
+  for (const std::string& d : { e + "\\shaders", e + "\\..\\shaders", e + "\\..\\..\\shaders", std::string("shaders") }) {
+    std::string s = readWholeFile(d + "\\" + name); if (!s.empty()) return s;
+  }
+  return "";
+}
 
 #define TP_GL_DEF(ret, name, args) PFN_tp_##name name = nullptr;
 TP_GL_FUNCS(TP_GL_DEF)

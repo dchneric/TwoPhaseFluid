@@ -37,13 +37,7 @@ static std::string exeDirA() {
   char buf[MAX_PATH]; GetModuleFileNameA(nullptr, buf, MAX_PATH);
   std::string s(buf); size_t p = s.find_last_of("\\/"); return p == std::string::npos ? "." : s.substr(0, p);
 }
-static std::string readText(const std::string& name) {
-  for (const std::string& d : { exeDirA() + "\\shaders\\", exeDirA() + "\\..\\shaders\\", std::string("shaders\\") }) {
-    std::ifstream f(d + name, std::ios::binary);
-    if (f) { std::stringstream ss; ss << f.rdbuf(); return ss.str(); }
-  }
-  return "";
-}
+static std::string readText(const std::string& name) { return loadShaderSource(name); }
 static std::wstring widen(const std::string& s) {
   if (s.empty()) return L"";
   int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
@@ -306,7 +300,7 @@ class Renderer {
 
   bool init(std::string& err) {
     std::string vs = readText("quad.vert"), fu = readText("upsample.frag"), fr = readText("raytrace.frag"), fs = readText("science.frag");
-    if (vs.empty() || fu.empty() || fr.empty() || fs.empty()) { err = "render shaders not found (shaders\\*.frag next to the exe)"; return false; }
+    if (vs.empty() || fu.empty() || fr.empty() || fs.empty()) { err = "render shaders are neither embedded nor in shaders\\"; return false; }
     progUp = compileProgram(vs, fu, &err); if (!progUp) return false;
     progRay = compileProgram(vs, fr, &err); if (!progRay) return false;
     { std::string f3 = fr; size_t p = f3.find("#version 330 core"); f3.insert(f3.find('\n', p) + 1, "#define PHI3D\n");

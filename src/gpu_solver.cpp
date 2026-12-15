@@ -27,12 +27,9 @@ std::string readFile(const std::string& path) {
 std::string solverSource() {
   static std::string src;
   if (!src.empty()) return src;
-  std::vector<std::string> dirs;
-  if (!GpuSolver::shaderDir.empty()) dirs.push_back(GpuSolver::shaderDir);
-  std::string e = exeDir();
-  dirs.push_back(e + "\\shaders"); dirs.push_back(e + "\\..\\shaders"); dirs.push_back("shaders"); dirs.push_back("..\\shaders");
-  for (auto& d : dirs) { src = readFile(d + "\\solver.comp"); if (!src.empty()) return src; }
-  throw std::runtime_error("shaders\\solver.comp not found next to the executable");
+  src = loadShaderSource("solver.comp", GpuSolver::shaderDir);
+  if (src.empty()) throw std::runtime_error("shader solver.comp is neither embedded nor in shaders\\");
+  return src;
 }
 const char* KNAME[] = { "K_DT", "K_START", "K_EXT", "K_ADV1", "K_ADV2P", "K_ADV2V", "K_RIPREP", "K_RIUPD", "K_VOLSUM", "K_VOLAPPLY",
                         "K_TAU", "K_VISCUPD", "K_FORCES", "K_PFACES", "K_PCELLS", "K_PCGINIT", "K_MGBUILD", "K_SMOOTH0", "K_JAC",

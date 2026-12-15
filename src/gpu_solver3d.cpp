@@ -13,14 +13,9 @@ double nowMs() { using namespace std::chrono; return duration<double, std::milli
 std::string source3d() {
   static std::string src;
   if (!src.empty()) return src;
-  char buf[MAX_PATH]; GetModuleFileNameA(nullptr, buf, MAX_PATH);
-  std::string e(buf); size_t p = e.find_last_of("\\/"); e = p == std::string::npos ? "." : e.substr(0, p);
-  for (const std::string& d : { GpuSolver::shaderDir, e + "\\shaders", e + "\\..\\shaders", std::string("shaders"), std::string("..\\shaders") }) {
-    if (d.empty()) continue;
-    std::ifstream f(d + "\\solver3d.comp", std::ios::binary);
-    if (f) { std::stringstream ss; ss << f.rdbuf(); src = ss.str(); return src; }
-  }
-  throw std::runtime_error("shaders\\solver3d.comp not found next to the executable");
+  src = loadShaderSource("solver3d.comp", GpuSolver::shaderDir);
+  if (src.empty()) throw std::runtime_error("shader solver3d.comp is neither embedded nor in shaders\\");
+  return src;
 }
 const char* KN[] = { "K_DT", "K_START", "K_EXT", "K_ADV1", "K_ADV2P", "K_ADV2V", "K_RIPREP", "K_RIUPD", "K_VOLSUM", "K_VOLAPPLY", "K_TAU",
                      "K_VISCUPD", "K_FORCES", "K_PFACES", "K_PCELLS", "K_PCGINIT", "K_MGBUILD", "K_SMOOTH0", "K_JAC", "K_RESID",
