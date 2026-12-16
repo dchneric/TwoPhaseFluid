@@ -172,17 +172,38 @@ GpuSolver3D::GpuSolver3D(int nx_, int ny_, int nz_, double W_, int liq, int liq2
     for (int l = 1; l < (int)lv.size(); l++) if (lv[l].n <= 1024) { tail = l; break; }
   }
   total = off;
+  { // Above splitMB the fields go into several buffers of 2^fShift floats instead of one: the driver
+    // has to find room in video memory for each allocation as a whole, and a single large one can be
+    // pushed out to (much slower) shared system memory while smaller pieces still fit. Each field
+    // access then picks its buffer, which costs about 20 % per step, so grids below splitMB, which
+    // have fitted as one buffer, keep it. (Two liquids at 128x80x64, 220 MB as one buffer, landed in
+    // shared memory on a 4 GB card with 2.8 GB in use and ran 20x slower than as 64 MB pieces.)
+    double splitMB = 192; if (const char* e = getenv("TP_FSPLIT_MB")) splitMB = atof(e);
+    const double pieceMB = std::min(64.0, splitMB);
+    GLint maxCS = 8; glGetIntegerv(GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS, &maxCS);
+    const size_t slots = (size_t)std::max(1, std::min(8, (int)maxCS - 2)); // S and I take two bindings
+    fShift = 0;
+    if (splitMB > 0 && (double)total * 4 > splitMB * 1048576.0 && slots > 1) {
+      fShift = 10; while ((double)(size_t(1) << fShift) * 4 < pieceMB * 1048576.0) fShift++;
+      while (((total + (size_t(1) << fShift) - 1) >> fShift) > slots) fShift++;
+    }
+  }
+  const size_t chunk = fShift ? size_t(1) << fShift : total, nBuf = (total + chunk - 1) / chunk;
   GLint maxBlock = 0; glGetIntegerv(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &maxBlock);
-  if (maxBlock > 0 && (double)total * 4 > (double)(unsigned)maxBlock) throw std::runtime_error("grid too large for one GPU storage buffer");
-  glGenBuffers(1, &bufF); glBindBuffer(GL_SHADER_STORAGE_BUFFER, bufF);
+  if (maxBlock > 0 && (double)chunk * 4 > (double)(unsigned)maxBlock) throw std::runtime_error("grid too large for the GPU storage buffers");
+  bufF.assign(nBuf, 0); glGenBuffers((GLsizei)nBuf, bufF.data());
   { // Immutable storage without CPU-mapping flags tells the driver the buffer is GPU-only, so it goes
     // to video memory; glBufferData's usage is only a hint, and a large buffer placed in system memory
     // makes every kernel many times slower. (GL 4.4 / ARB_buffer_storage; uploads use glBufferSubData.)
     typedef void(APIENTRY * PFN_BufferStorage)(GLenum, ptrdiff_t, const void*, GLbitfield);
     static PFN_BufferStorage bufferStorage = (PFN_BufferStorage)wglGetProcAddress("glBufferStorage");
-    std::vector<float> z(total, 0.0f);
-    if (bufferStorage) bufferStorage(GL_SHADER_STORAGE_BUFFER, (ptrdiff_t)(total * 4), z.data(), 0x0100 /* GL_DYNAMIC_STORAGE_BIT */);
-    else glBufferData(GL_SHADER_STORAGE_BUFFER, total * 4, z.data(), GL_DYNAMIC_COPY);
+    std::vector<float> z(chunk, 0.0f);
+    for (size_t b = 0; b < nBuf; b++) {
+      const size_t n = std::min(chunk, total - b * chunk);
+      glBindBuffer(GL_SHADER_STORAGE_BUFFER, bufF[b]);
+      if (bufferStorage) bufferStorage(GL_SHADER_STORAGE_BUFFER, (ptrdiff_t)(n * 4), z.data(), 0x0100 /* GL_DYNAMIC_STORAGE_BIT */);
+      else glBufferData(GL_SHADER_STORAGE_BUFFER, n * 4, z.data(), GL_DYNAMIC_COPY);
+    }
   }
   glGenBuffers(1, &bufS); glBindBuffer(GL_SHADER_STORAGE_BUFFER, bufS);
   { std::vector<double> z(S_COUNT, 0.0); glBufferData(GL_SHADER_STORAGE_BUFFER, S_COUNT * 8, z.data(), GL_DYNAMIC_COPY); }
@@ -196,7 +217,8 @@ GpuSolver3D::GpuSolver3D(int nx_, int ny_, int nz_, double W_, int liq, int liq2
 GpuSolver3D::~GpuSolver3D() {
   for (auto& s : snaps) { if (s.fence) glDeleteSync(s.fence); glDeleteBuffers(1, &s.buf); if (s.timed) { GLuint q[2] = { s.q0, s.q1 }; glDeleteQueries(2, q); } }
   for (GLuint b : freeBufs) glDeleteBuffers(1, &b);
-  GLuint b[4] = { bufF, bufS, bufI, bufP }; glDeleteBuffers(4, b);
+  glDeleteBuffers((GLsizei)bufF.size(), bufF.data());
+  GLuint b[3] = { bufS, bufI, bufP }; glDeleteBuffers(3, b);
   glDeleteQueries(1, &chunkQ);
 }
 
@@ -204,6 +226,7 @@ std::string GpuSolver3D::prelude() const {
   std::ostringstream s;
   s << "#version 430\n" << (nls == 3 ? "#define MULTI\n" : "") << "#define NX " << nx << "\n#define NY " << ny << "\n#define NZ " << nz << "\n#define NC " << nc << "\n#define NU " << nu
     << "\n#define NV " << nv << "\n#define NW " << nw << "\n#define NGC " << ngc << "\n#define NGF " << ngf << "\n";
+  if (fShift) s << "#define FSPLIT " << bufF.size() << "\n#define FSHIFT " << fShift << "\n";
   s.precision(9); s << std::scientific << "#define HH " << (float)h << "\n#define DEPTH " << (float)D << "\n" << std::defaultfloat;
   auto O = [&](const char* n, size_t v) { s << "#define " << n << " " << v << "\n"; };
   O("O_PHI", oPHI); O("O_PHIN", oPHIN); O("O_PHI0", oPHI0); O("O_U", oU); O("O_V", oV); O("O_W", oW); O("O_UN", oUN); O("O_VN", oVN); O("O_WN", oWN);
@@ -256,7 +279,8 @@ void GpuSolver3D::setParams(double tStop, double dtCap, bool forceDt, int pcgIss
   P.nu = nuSweeps; P.coarseSweeps = coarseSweeps; P.capOn = airCapFactor > 0; P.viscOn = muL > 0; P.forceDt = forceDt; P.pcgIssued = pcgIssued;
   P.rhoO = (float)(nls == 3 ? rhoO : 1000.0); P.muO = (float)muO; P.sigOA = surfaceTension ? (float)sigOA : 0.0f; P.sigWO = surfaceTension ? (float)sigWO : 0.0f;
   glBindBuffer(GL_UNIFORM_BUFFER, bufP); glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof P, &P);
-  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, bufF); glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, bufS);
+  for (size_t b = 0; b < bufF.size(); b++) glBindBufferBase(GL_SHADER_STORAGE_BUFFER, b ? (GLuint)(3 + b) : 0, bufF[b]);
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, bufS);
   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, bufI); glBindBufferBase(GL_UNIFORM_BUFFER, 3, bufP);
 }
 
@@ -276,16 +300,26 @@ void GpuSolver3D::readScalars(double* s, int n) {
   glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT); spinWait();
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, bufS); glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, n * 8, s);
 }
+void GpuSolver3D::putF(size_t off, const std::vector<float>& f) {
+  forPieces(off, f.size(), [&](GLuint buf, size_t byteOff, size_t n, size_t done) {
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf); glBufferSubData(GL_SHADER_STORAGE_BUFFER, byteOff, n * 4, f.data() + done);
+  });
+}
+void GpuSolver3D::getF(size_t off, size_t n, float* out) {
+  forPieces(off, n, [&](GLuint buf, size_t byteOff, size_t cnt, size_t done) {
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf); glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, byteOff, cnt * 4, out + done);
+  });
+}
 void GpuSolver3D::downloadRegion(size_t off, size_t n, std::vector<double>& v) {
   std::vector<float> f(n);
   glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT); spinWait();
-  glBindBuffer(GL_SHADER_STORAGE_BUFFER, bufF); glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, off * 4, n * 4, f.data());
+  getF(off, n, f.data());
   v.assign(f.begin(), f.end());
 }
 void GpuSolver3D::readVelocityStats() {
   std::vector<float> part(oPUA + ngf - oPUL);
   glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT); spinWait();
-  glBindBuffer(GL_SHADER_STORAGE_BUFFER, bufF); glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, oPUL * 4, part.size() * 4, part.data());
+  getF(oPUL, part.size(), part.data());
   float a = 0, b = 0;
   for (int i = 0; i < ngc; i++) a = std::max(a, part[i]);
   for (int i = 0; i < ngf; i++) b = std::max(b, part[oPUA - oPUL + i]);
@@ -293,10 +327,7 @@ void GpuSolver3D::readVelocityStats() {
 }
 
 void GpuSolver3D::load(const Scene3D& sc, int reinitSteps) {
-  auto up = [&](size_t off, const std::vector<double>& v) {
-    std::vector<float> f(v.begin(), v.end());
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, bufF); glBufferSubData(GL_SHADER_STORAGE_BUFFER, off * 4, f.size() * 4, f.data());
-  };
+  auto up = [&](size_t off, const std::vector<double>& v) { putF(off, std::vector<float>(v.begin(), v.end())); };
   if (nls == 3) {
     std::vector<double> all((size_t)3 * nc);
     for (int c = 0; c < nc; c++) {
@@ -416,9 +447,13 @@ void GpuSolver3D::requestSnapshot(double target, int tag) {
   if (!freeBufs.empty()) { sn.buf = freeBufs.back(); freeBufs.pop_back(); }
   else { glGenBuffers(1, &sn.buf); glBindBuffer(GL_COPY_WRITE_BUFFER, sn.buf); glBufferData(GL_COPY_WRITE_BUFFER, bytes, nullptr, GL_STREAM_READ); }
   glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-  glBindBuffer(GL_COPY_WRITE_BUFFER, sn.buf); glBindBuffer(GL_COPY_READ_BUFFER, bufF);
+  glBindBuffer(GL_COPY_WRITE_BUFFER, sn.buf);
   size_t o = 0;
-  auto cp = [&](size_t src, size_t n) { glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, src * 4, o, n * 4); o += n * 4; };
+  auto cp = [&](size_t src, size_t n) {
+    forPieces(src, n, [&](GLuint buf, size_t byteOff, size_t cnt, size_t) {
+      glBindBuffer(GL_COPY_READ_BUFFER, buf); glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, byteOff, o, cnt * 4); o += cnt * 4;
+    });
+  };
   cp(oPHI, (size_t)nls * nc); cp(oU, nu); cp(oV, nv); cp(oW, nw); cp(oP, nc);
   glBindBuffer(GL_COPY_READ_BUFFER, bufS); glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, o, S_COUNT * 8); o += S_COUNT * 8;
   glBindBuffer(GL_COPY_READ_BUFFER, bufI); glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, o, 16);

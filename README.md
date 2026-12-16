@@ -52,7 +52,7 @@ Computed without interaction, then played back (see [Offline runs](#controls)).
 
 - Windows 10 or 11 (x64), and a CPU with AVX2.
 - A GPU with OpenGL 4.3 for the GPU back end. 3D and two-liquid runs need it; 2D single-liquid runs can also use the CPU.
-- For the offline 3D grids, free GPU memory in one block: the solver needs about 110 / 150 MB at 112 × 70 × 56, 170 / 230 MB at 128 × 80 × 64 and 330 / 450 MB at 160 × 100 × 80 (one / two liquids). If other programs leave too little, the driver puts it in shared system memory and the run slows to a crawl; the app says so after 45 s without progress. On the development machine (4 GB card, 2.8 GB used by other programs) two liquids ran at 112 × 70 × 56 but not at 128 × 80 × 64, and one liquid ran at 128 × 80 × 64.
+- For the offline 3D grids, free GPU memory: about 110 / 150 MB at 112 × 70 × 56, 160 / 220 MB at 128 × 80 × 64 and 310 / 430 MB at 160 × 100 × 80 (one / two liquids). Above 192 MB the solver splits it into 64 MB buffers, which the driver can place in video memory more easily than one large block. If other programs still leave too little, part of it goes to shared system memory and the run slows to a crawl; the app says so after 45 s without progress. On the development machine (4 GB card, 2.8 GB used by other programs) every offline grid runs with one or two liquids.
 
 ## Build
 
@@ -147,7 +147,8 @@ references, is in [docs/ALGORITHMS.md](docs/ALGORITHMS.md). In short:
 real time, the 3D deep tank at 0.1–0.2×, fine grids much slower; Replay shows
 every run at true speed. Offline, 2 s of simulated time took 2 minutes at
 112 × 70 × 56 (Rayleigh–Taylor, two liquids) and 9 minutes at 128 × 80 × 64
-(corner dam break). See
+(corner dam break); with two liquids, 128 × 80 × 64 and 160 × 100 × 80 take
+about 4 and 13 minutes. See
 [§ 9](docs/ALGORITHMS.md#9-performance).
 
 ## Credits

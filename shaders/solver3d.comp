@@ -17,7 +17,92 @@
 #define LSIZE 256
 #endif
 layout(local_size_x = LSIZE) in;
+// The float fields live in one buffer, or, on big grids, in FSPLIT buffers of 2^FSHIFT floats
+// each (several smaller allocations fit in video memory where one large one may not).
+// FR / FW read and write the flat field address space either way.
+#ifdef FSPLIT
+layout(std430, binding = 0) buffer FB0 { float F0[]; };
+#if FSPLIT > 1
+layout(std430, binding = 4) buffer FB1 { float F1[]; };
+#endif
+#if FSPLIT > 2
+layout(std430, binding = 5) buffer FB2 { float F2[]; };
+#endif
+#if FSPLIT > 3
+layout(std430, binding = 6) buffer FB3 { float F3[]; };
+#endif
+#if FSPLIT > 4
+layout(std430, binding = 7) buffer FB4 { float F4[]; };
+#endif
+#if FSPLIT > 5
+layout(std430, binding = 8) buffer FB5 { float F5[]; };
+#endif
+#if FSPLIT > 6
+layout(std430, binding = 9) buffer FB6 { float F6[]; };
+#endif
+#if FSPLIT > 7
+layout(std430, binding = 10) buffer FB7 { float F7[]; };
+#endif
+float FR(int a) {
+  const int o = a & ((1 << FSHIFT) - 1);
+  switch (a >> FSHIFT) {
+  case 0: return F0[o];
+#if FSPLIT > 1
+  case 1: return F1[o];
+#endif
+#if FSPLIT > 2
+  case 2: return F2[o];
+#endif
+#if FSPLIT > 3
+  case 3: return F3[o];
+#endif
+#if FSPLIT > 4
+  case 4: return F4[o];
+#endif
+#if FSPLIT > 5
+  case 5: return F5[o];
+#endif
+#if FSPLIT > 6
+  case 6: return F6[o];
+#endif
+#if FSPLIT > 7
+  case 7: return F7[o];
+#endif
+  }
+  return 0.0;
+}
+void FW(int a, float v) {
+  const int o = a & ((1 << FSHIFT) - 1);
+  switch (a >> FSHIFT) {
+  case 0: F0[o] = v; return;
+#if FSPLIT > 1
+  case 1: F1[o] = v; return;
+#endif
+#if FSPLIT > 2
+  case 2: F2[o] = v; return;
+#endif
+#if FSPLIT > 3
+  case 3: F3[o] = v; return;
+#endif
+#if FSPLIT > 4
+  case 4: F4[o] = v; return;
+#endif
+#if FSPLIT > 5
+  case 5: F5[o] = v; return;
+#endif
+#if FSPLIT > 6
+  case 6: F6[o] = v; return;
+#endif
+#if FSPLIT > 7
+  case 7: F7[o] = v; return;
+#endif
+  }
+}
+#else
 layout(std430, binding = 0) buffer FB { float F[]; };
+#define FR(a) F[a]
+#define FW(a, v) F[a] = (v)
+#endif
 layout(std430, binding = 1) buffer SB { double S[]; };
 layout(std430, binding = 2) buffer IB { int IC[]; };
 layout(std140, binding = 3) uniform PB {
@@ -89,14 +174,14 @@ float groupMaxF(float v) {
 }
 double sumPartials(int base, int count) {
   double a = 0.0;
-  for (int k = LID; k < count; k += 256) a += double(F[base + k]);
+  for (int k = LID; k < count; k += 256) a += double(FR(base + k));
   redD[LID] = a; barrier();
   for (int s = 128; s > 0; s >>= 1) { if (LID < s) redD[LID] += redD[LID + s]; barrier(); }
   double r = redD[0]; barrier(); return r;
 }
 float maxPartials(int base, int count) {
   float a = 0.0;
-  for (int k = LID; k < count; k += 256) a = max(a, F[base + k]);
+  for (int k = LID; k < count; k += 256) a = max(a, FR(base + k));
   return groupMaxF(a);
 }
 bool pcgDone() { return S[S_DONE] > 0.5; }
@@ -113,9 +198,9 @@ int cclamp(int i, int j, int k) { return cidx(clamp(i, 0, NX - 1), clamp(j, 0, N
 // level set l of phase l at cell c (single liquid: phase 2 = air = -phi, phase 1 absent)
 float LSc(int l, int c) {
 #ifdef MULTI
-  return F[O_PHI + l * NC + c];
+  return FR(O_PHI + l * NC + c);
 #else
-  return l == 0 ? F[O_PHI + c] : (l == 2 ? -F[O_PHI + c] : 1e9);
+  return l == 0 ? FR(O_PHI + c) : (l == 2 ? -FR(O_PHI + c) : 1e9);
 #endif
 }
 vec3 lsVec(int c) { return vec3(LSc(0, c), LSc(1, c), LSc(2, c)); }
@@ -124,16 +209,16 @@ int phaseC(int c) {
 #ifdef MULTI
   return phaseOf(lsVec(c));
 #else
-  return F[O_PHI + c] < 0.0 ? 0 : 2;
+  return FR(O_PHI + c) < 0.0 ? 0 : 2;
 #endif
 }
 // signed distance to the liquid (both liquids), negative inside: used for masks
 float PHI(int i, int j, int k) {
   int c = cclamp(i, j, k);
 #ifdef MULTI
-  return -F[O_PHI + 2 * NC + c];
+  return -FR(O_PHI + 2 * NC + c);
 #else
-  return F[O_PHI + c];
+  return FR(O_PHI + c);
 #endif
 }
 float rhoP(int p) { return p == 0 ? rhoL : (p == 1 ? rhoO : rhoG); }
@@ -156,8 +241,8 @@ float tri(int base, ivec3 n, vec3 g) {
   vec3 f = g - vec3(i);
   int sx = (m.x > 0) ? 1 : 0, sy = (m.y > 0) ? n.x : 0, sz = (m.z > 0) ? n.x * n.y : 0;
   int k = base + i.x + n.x * (i.y + n.y * i.z);
-  float c000 = F[k], c100 = F[k + sx], c010 = F[k + sy], c110 = F[k + sx + sy];
-  float c001 = F[k + sz], c101 = F[k + sx + sz], c011 = F[k + sy + sz], c111 = F[k + sx + sy + sz];
+  float c000 = FR(k), c100 = FR(k + sx), c010 = FR(k + sy), c110 = FR(k + sx + sy);
+  float c001 = FR(k + sz), c101 = FR(k + sx + sz), c011 = FR(k + sy + sz), c111 = FR(k + sx + sy + sz);
   float a = mix(mix(c000, c100, f.x), mix(c010, c110, f.x), f.y);
   float b = mix(mix(c001, c101, f.x), mix(c011, c111, f.x), f.y);
   return mix(a, b, f.z);
@@ -169,8 +254,8 @@ float triMM(int base, ivec3 n, vec3 g, out float mn, out float mx) {
   vec3 f = g - vec3(i);
   int sx = (m.x > 0) ? 1 : 0, sy = (m.y > 0) ? n.x : 0, sz = (m.z > 0) ? n.x * n.y : 0;
   int k = base + i.x + n.x * (i.y + n.y * i.z);
-  float c000 = F[k], c100 = F[k + sx], c010 = F[k + sy], c110 = F[k + sx + sy];
-  float c001 = F[k + sz], c101 = F[k + sx + sz], c011 = F[k + sy + sz], c111 = F[k + sx + sy + sz];
+  float c000 = FR(k), c100 = FR(k + sx), c010 = FR(k + sy), c110 = FR(k + sx + sy);
+  float c001 = FR(k + sz), c101 = FR(k + sx + sz), c011 = FR(k + sy + sz), c111 = FR(k + sx + sy + sz);
   mn = min(min(min(c000, c100), min(c010, c110)), min(min(c001, c101), min(c011, c111)));
   mx = max(max(max(c000, c100), max(c010, c110)), max(max(c001, c101), max(c011, c111)));
   float a = mix(mix(c000, c100, f.x), mix(c010, c110, f.x), f.y);
@@ -243,13 +328,13 @@ float curvPair(int i, int j, int k, int a, int b) {
 float applyAL(int l, int xo, int i, int j, int k) {
   int nx = LNX[l], ny = LNY[l], nz = LNZ[l];
   int c = i + nx * (j + ny * k), sy = nx, sz = nx * ny;
-  float s = F[LAD[l] + c] * F[xo + c];
-  if (i + 1 < nx) s += F[LAX[l] + c] * F[xo + c + 1];
-  if (i > 0) s += F[LAX[l] + c - 1] * F[xo + c - 1];
-  if (j + 1 < ny) s += F[LAY[l] + c] * F[xo + c + sy];
-  if (j > 0) s += F[LAY[l] + c - sy] * F[xo + c - sy];
-  if (k + 1 < nz) s += F[LAZ[l] + c] * F[xo + c + sz];
-  if (k > 0) s += F[LAZ[l] + c - sz] * F[xo + c - sz];
+  float s = FR(LAD[l] + c) * FR(xo + c);
+  if (i + 1 < nx) s += FR(LAX[l] + c) * FR(xo + c + 1);
+  if (i > 0) s += FR(LAX[l] + c - 1) * FR(xo + c - 1);
+  if (j + 1 < ny) s += FR(LAY[l] + c) * FR(xo + c + sy);
+  if (j > 0) s += FR(LAY[l] + c - sy) * FR(xo + c - sy);
+  if (k + 1 < nz) s += FR(LAZ[l] + c) * FR(xo + c + sz);
+  if (k > 0) s += FR(LAZ[l] + c - sz) * FR(xo + c - sz);
   return s;
 }
 // multigrid transfer weights per axis (ratio 2: bilinear 3/4-1/4; ratio 1: identity)
@@ -312,26 +397,26 @@ void main() {
   if (HALTED) return;
   int q = GID;
   if (q < NU) {
-    F[O_UE + q] = F[O_U + q];
+    FW(O_UE + q, FR(O_U + q));
     int i = q % (NX + 1), r = q / (NX + 1), j = r % NY, k = r / NY;
     bool l = i > 0 && PHI(i - 1, j, k) < 0.0, rr = i < NX && PHI(i, j, k) < 0.0;
-    F[O_KU + q] = (l || rr) ? 1.0 : 0.0;
+    FW(O_KU + q, (l || rr) ? 1.0 : 0.0);
   } else if (q < NU + NV) {
-    q -= NU; F[O_VE + q] = F[O_V + q];
+    q -= NU; FW(O_VE + q, FR(O_V + q));
     int i = q % NX, r = q / NX, j = r % (NY + 1), k = r / (NY + 1);
     bool b = j > 0 && PHI(i, j - 1, k) < 0.0, t = j < NY && PHI(i, j, k) < 0.0;
-    F[O_KV + q] = (b || t) ? 1.0 : 0.0;
+    FW(O_KV + q, (b || t) ? 1.0 : 0.0);
   } else if (q < NU + NV + NW) {
-    q -= NU + NV; F[O_WE + q] = F[O_W + q];
+    q -= NU + NV; FW(O_WE + q, FR(O_W + q));
     int i = q % NX, r = q / NX, j = r % NY, k = r / NY;
     bool b = k > 0 && PHI(i, j, k - 1) < 0.0, f = k < NZ && PHI(i, j, k) < 0.0;
-    F[O_KW + q] = (b || f) ? 1.0 : 0.0;
+    FW(O_KW + q, (b || f) ? 1.0 : 0.0);
   }
   if (GRP == 0) {
     float fl = 0.0, f2 = 0.0;
     for (int n = LID; n < NX * NZ; n += 256) {
       int i = n % NX, k = n / NX, c = cidx(i, NY - 1, k);
-      float vt = F[O_V + i + NX * (NY + (NY + 1) * k)];
+      float vt = FR(O_V + i + NX * (NY + (NY + 1) * k));
       if (vt > 0.0) { fl += vt * heavL(LSc(0, c)); f2 += vt * heavL(LSc(1, c)); }
     }
     fl = groupSumF(fl); f2 = groupSumF(f2);
@@ -347,12 +432,12 @@ void main() {
 // one layer of liquid-velocity extrapolation; uA = mask parity
 float extAvg(int eo, int mS, int q, int s1, bool ok1, int s2, bool ok2, int s3, bool ok3, int s4, bool ok4, int s5, bool ok5, int s6, bool ok6, out int n) {
   float s = 0.0; n = 0;
-  if (ok1 && F[mS + q + s1] > 0.5) { s += F[eo + q + s1]; n++; }
-  if (ok2 && F[mS + q + s2] > 0.5) { s += F[eo + q + s2]; n++; }
-  if (ok3 && F[mS + q + s3] > 0.5) { s += F[eo + q + s3]; n++; }
-  if (ok4 && F[mS + q + s4] > 0.5) { s += F[eo + q + s4]; n++; }
-  if (ok5 && F[mS + q + s5] > 0.5) { s += F[eo + q + s5]; n++; }
-  if (ok6 && F[mS + q + s6] > 0.5) { s += F[eo + q + s6]; n++; }
+  if (ok1 && FR(mS + q + s1) > 0.5) { s += FR(eo + q + s1); n++; }
+  if (ok2 && FR(mS + q + s2) > 0.5) { s += FR(eo + q + s2); n++; }
+  if (ok3 && FR(mS + q + s3) > 0.5) { s += FR(eo + q + s3); n++; }
+  if (ok4 && FR(mS + q + s4) > 0.5) { s += FR(eo + q + s4); n++; }
+  if (ok5 && FR(mS + q + s5) > 0.5) { s += FR(eo + q + s5); n++; }
+  if (ok6 && FR(mS + q + s6) > 0.5) { s += FR(eo + q + s6); n++; }
   return s;
 }
 void main() {
@@ -369,10 +454,10 @@ void main() {
     q -= NU + NV; mS = par ? O_KW2 : O_KW; mD = par ? O_KW : O_KW2; eo = O_WE; nx = NX; ny = NY; nz = NZ + 1;
     i = q % nx; int r = q / nx; j = r % ny; k = r / ny; wall = k == 0 || k == NZ;
   } else return;
-  if (F[mS + q] > 0.5 || wall) { F[mD + q] = F[mS + q]; return; }
+  if (FR(mS + q) > 0.5 || wall) { FW(mD + q, FR(mS + q)); return; }
   int n;
   float s = extAvg(eo, mS, q, -1, i > 0, 1, i < nx - 1, -nx, j > 0, nx, j < ny - 1, -nx * ny, k > 0, nx * ny, k < nz - 1, n);
-  if (n > 0) { F[eo + q] = s / float(n); F[mD + q] = 1.0; } else F[mD + q] = 0.0;
+  if (n > 0) { FW(eo + q, s / float(n)); FW(mD + q, 1.0); } else FW(mD + q, 0.0);
 }
 #endif
 
@@ -392,7 +477,7 @@ void main() {
         if (l == 2) { if (val > -da) val = -da; } else if (val < da) val = da;
         lo = min(lo, val); hi = max(hi, val);
       }
-      F[O_FWD + l * NC + q] = val; F[O_MN + l * NC + q] = lo; F[O_MX + l * NC + q] = hi;
+      FW(O_FWD + l * NC + q, val); FW(O_MN + l * NC + q, lo); FW(O_MX + l * NC + q, hi);
     }
     return;
   }
@@ -404,7 +489,7 @@ void main() {
   vec3 tp = traceG(vec3(p) + off, -dt * IH);
   float lo, hi;
   float val = triMM(src, n, tp - off, lo, hi);
-  F[O_FWD + NCL + g] = val; F[O_MN + NCL + g] = lo; F[O_MX + NCL + g] = hi;
+  FW(O_FWD + NCL + g, val); FW(O_MN + NCL + g, lo); FW(O_MX + NCL + g, hi);
 }
 #endif
 
@@ -417,10 +502,10 @@ void main() {
   for (int l = 0; l < NLS; l++) {
     int o = l * NC;
     float rev = tri(O_FWD + o, NCELL, tp - 0.5);
-    float f = F[O_FWD + o + c];
-    float val = f + 0.5 * (F[O_PHI + o + c] - rev);
-    if (val < F[O_MN + o + c] || val > F[O_MX + o + c]) val = f;
-    F[O_PHIN + o + c] = val;
+    float f = FR(O_FWD + o + c);
+    float val = f + 0.5 * (FR(O_PHI + o + c) - rev);
+    if (val < FR(O_MN + o + c) || val > FR(O_MX + o + c)) val = f;
+    FW(O_PHIN + o + c, val);
   }
 }
 #endif
@@ -430,7 +515,7 @@ void main() {
 bool nearInterface(int ca, int cb) {
   const float band = 2.0 * HH;
   for (int l = 0; l < NLS; l++) {
-    float pa = F[O_PHIN + l * NC + ca], pb = F[O_PHIN + l * NC + cb];
+    float pa = FR(O_PHIN + l * NC + ca), pb = FR(O_PHIN + l * NC + cb);
     if (abs(pa) < band || abs(pb) < band || pa * pb <= 0.0) return true;
   }
   return false;
@@ -442,17 +527,17 @@ void main() {
   ivec3 n; vec3 off; int fwd, src, outO; kindInfo(kind, n, off, fwd, src, outO);
   int qq = NCL + g - fwd, q = NCL + g;
   ivec3 p = ivec3(qq % n.x, (qq / n.x) % n.y, qq / (n.x * n.y));
-  if ((kind == 1 && (p.x == 0 || p.x == NX)) || (kind == 2 && p.y == 0) || (kind == 3 && (p.z == 0 || p.z == NZ))) { F[outO + qq] = 0.0; return; }
+  if ((kind == 1 && (p.x == 0 || p.x == NX)) || (kind == 2 && p.y == 0) || (kind == 3 && (p.z == 0 || p.z == NZ))) { FW(outO + qq, 0.0); return; }
   ivec3 a = p, b = p;
   if (kind == 1) a.x -= 1; else if (kind == 2) a.y -= 1; else a.z -= 1;
   a = clamp(a, ivec3(0), NCELL - 1); b = clamp(b, ivec3(0), NCELL - 1);
-  if (nearInterface(cidx(a.x, a.y, a.z), cidx(b.x, b.y, b.z))) { F[outO + qq] = F[O_FWD + q]; return; }
+  if (nearInterface(cidx(a.x, a.y, a.z), cidx(b.x, b.y, b.z))) { FW(outO + qq, FR(O_FWD + q)); return; }
   vec3 tp = traceG(vec3(p) + off, dt * IH);
   float rev = tri(O_FWD + fwd, n, tp - off);
-  float f = F[O_FWD + q];
-  float val = f + 0.5 * (F[src + qq] - rev);
-  if (val < F[O_MN + q] || val > F[O_MX + q]) val = f;
-  F[outO + qq] = val;
+  float f = FR(O_FWD + q);
+  float val = f + 0.5 * (FR(src + qq) - rev);
+  if (val < FR(O_MN + q) || val > FR(O_MX + q)) val = f;
+  FW(outO + qq, val);
 }
 #endif
 
@@ -460,10 +545,10 @@ void main() {
 int LB0 = 0; // level-set block offset (l * NC)
 float crossAt(int c, int idx, int n, int s) { // pair (c, c+s) along an axis
   int o = O_PHIN + LB0;
-  float a = F[o + c], b = F[o + c + s];
+  float a = FR(o + c), b = FR(o + c + s);
   if (a * b >= 0.0) return -1.0;
-  float dl = idx > 0 ? F[o + c - s] - 2.0 * a + b : a - 2.0 * b + (idx + 2 < n ? F[o + c + 2 * s] : b);
-  float dr = idx + 2 < n ? a - 2.0 * b + F[o + c + 2 * s] : dl;
+  float dl = idx > 0 ? FR(o + c - s) - 2.0 * a + b : a - 2.0 * b + (idx + 2 < n ? FR(o + c + 2 * s) : b);
+  float dr = idx + 2 < n ? a - 2.0 * b + FR(o + c + 2 * s) : dl;
   return crossing(a, b, mm(dl, dr));
 }
 void main() {
@@ -471,35 +556,35 @@ void main() {
   int q = GID; if (q >= NCL) return;
   LB0 = (q / NC) * NC; int c = q % NC;
   int i = c % NX, j = (c / NX) % NY, k = c / SXY;
-  F[O_PHI0 + LB0 + c] = F[O_PHIN + LB0 + c];
+  FW(O_PHI0 + LB0 + c, FR(O_PHIN + LB0 + c));
   float s;
-  s = i < NX - 1 ? crossAt(c, i, NX, 1) : -1.0;           F[O_GXP + LB0 + c] = s >= 0.0 ? s * HH : 0.0;
-  s = i > 0 ? crossAt(c - 1, i - 1, NX, 1) : -1.0;        F[O_GXM + LB0 + c] = s >= 0.0 ? (1.0 - s) * HH : 0.0;
-  s = j < NY - 1 ? crossAt(c, j, NY, NX) : -1.0;          F[O_GYP + LB0 + c] = s >= 0.0 ? s * HH : 0.0;
-  s = j > 0 ? crossAt(c - NX, j - 1, NY, NX) : -1.0;      F[O_GYM + LB0 + c] = s >= 0.0 ? (1.0 - s) * HH : 0.0;
-  s = k < NZ - 1 ? crossAt(c, k, NZ, SXY) : -1.0;         F[O_GZP + LB0 + c] = s >= 0.0 ? s * HH : 0.0;
-  s = k > 0 ? crossAt(c - SXY, k - 1, NZ, SXY) : -1.0;    F[O_GZM + LB0 + c] = s >= 0.0 ? (1.0 - s) * HH : 0.0;
+  s = i < NX - 1 ? crossAt(c, i, NX, 1) : -1.0;           FW(O_GXP + LB0 + c, s >= 0.0 ? s * HH : 0.0);
+  s = i > 0 ? crossAt(c - 1, i - 1, NX, 1) : -1.0;        FW(O_GXM + LB0 + c, s >= 0.0 ? (1.0 - s) * HH : 0.0);
+  s = j < NY - 1 ? crossAt(c, j, NY, NX) : -1.0;          FW(O_GYP + LB0 + c, s >= 0.0 ? s * HH : 0.0);
+  s = j > 0 ? crossAt(c - NX, j - 1, NY, NX) : -1.0;      FW(O_GYM + LB0 + c, s >= 0.0 ? (1.0 - s) * HH : 0.0);
+  s = k < NZ - 1 ? crossAt(c, k, NZ, SXY) : -1.0;         FW(O_GZP + LB0 + c, s >= 0.0 ? s * HH : 0.0);
+  s = k > 0 ? crossAt(c - SXY, k - 1, NZ, SXY) : -1.0;    FW(O_GZM + LB0 + c, s >= 0.0 ? (1.0 - s) * HH : 0.0);
 }
 #endif
 
 #ifdef K_RIUPD
 // re-initialisation iteration (ENO2 + sub-cell fix); uA = 0: phiN -> phi, 1: phi -> phiN
 float d2At(int src, int c, int idx, int n, int s) {
-  float p = F[src + c];
-  return ((idx < n - 1 ? F[src + c + s] : p) - 2.0 * p + (idx > 0 ? F[src + c - s] : p)) * IH2;
+  float p = FR(src + c);
+  return ((idx < n - 1 ? FR(src + c + s) : p) - 2.0 * p + (idx > 0 ? FR(src + c - s) : p)) * IH2;
 }
 // one-sided derivatives along an axis: m (backward), p (forward)
 void axisDerivs(int src, int c, int idx, int n, int s, int ogm, int ogp, inout float dmin, out float dm, out float dp) {
-  float p = F[src + c];
+  float p = FR(src + c);
   float dc = d2At(src, c, idx, n, s);
   float dl = idx > 0 ? d2At(src, c - s, idx - 1, n, s) : dc, dr = idx < n - 1 ? d2At(src, c + s, idx + 1, n, s) : dc;
   float ml = mm(dc, dl), mr = mm(dc, dr);
-  float g = F[ogm + c];
+  float g = FR(ogm + c);
   if (g > 0.0) { dm = p / g + 0.5 * g * ml; dmin = min(dmin, g); }
-  else dm = idx > 0 ? (p - F[src + c - s]) * IH + 0.5 * HH * ml : 0.0;
-  g = F[ogp + c];
+  else dm = idx > 0 ? (p - FR(src + c - s)) * IH + 0.5 * HH * ml : 0.0;
+  g = FR(ogp + c);
   if (g > 0.0) { dp = -p / g - 0.5 * g * mr; dmin = min(dmin, g); }
-  else dp = idx < n - 1 ? (F[src + c + s] - p) * IH - 0.5 * HH * mr : 0.0;
+  else dp = idx < n - 1 ? (FR(src + c + s) - p) * IH - 0.5 * HH * mr : 0.0;
 }
 void main() {
   if (HALTED) return;
@@ -507,8 +592,8 @@ void main() {
   int lb = (q / NC) * NC, c = q % NC;
   int src = (uA == 0 ? O_PHIN : O_PHI) + lb, dst = (uA == 0 ? O_PHI : O_PHIN) + lb;
   int i = c % NX, j = (c / NX) % NY, k = c / SXY;
-  float p = F[src + c], p0 = F[O_PHI0 + lb + c];
-  if (p0 == 0.0) { F[dst + c] = 0.0; return; }
+  float p = FR(src + c), p0 = FR(O_PHI0 + lb + c);
+  if (p0 == 0.0) { FW(dst + c, 0.0); return; }
   float dmin = HH, a, b, cc, d, e = 0.0, f = 0.0;
   axisDerivs(src, c, i, NX, 1, O_GXM + lb, O_GXP + lb, dmin, a, b);
   axisDerivs(src, c, j, NY, NX, O_GYM + lb, O_GYP + lb, dmin, cc, d);
@@ -517,11 +602,11 @@ void main() {
   if (p0 > 0.0) {
     float ap = max(a, 0.0), bm = min(b, 0.0), cp = max(cc, 0.0), dm = min(d, 0.0), ep = max(e, 0.0), fm = min(f, 0.0);
     G = sqrt(max(ap * ap, bm * bm) + max(cp * cp, dm * dm) + max(ep * ep, fm * fm)) - 1.0;
-    F[dst + c] = p - 0.3 * dmin * G;
+    FW(dst + c, p - 0.3 * dmin * G);
   } else {
     float am = min(a, 0.0), bp = max(b, 0.0), cm = min(cc, 0.0), dp = max(d, 0.0), em = min(e, 0.0), fp = max(f, 0.0);
     G = sqrt(max(am * am, bp * bp) + max(cm * cm, dp * dp) + max(em * em, fp * fp)) - 1.0;
-    F[dst + c] = p + 0.3 * dmin * G;
+    FW(dst + c, p + 0.3 * dmin * G);
   }
 }
 #endif
@@ -531,15 +616,15 @@ void main() {
 void main() {
   if (HALTED) return;
   int c = GID; int src = uA == 0 ? O_PHI : O_PHIN;
-  float p0 = c < NC ? F[src + c] : 1e9;
+  float p0 = c < NC ? FR(src + c) : 1e9;
   float a = groupSumF(c < NC ? heavL(p0) : 0.0);
   float l = groupSumF(c < NC ? deltaF(p0) : 0.0);
-  if (LID == 0) { F[O_PA + GRP] = a; F[O_PB + GRP] = l; }
+  if (LID == 0) { FW(O_PA + GRP, a); FW(O_PB + GRP, l); }
 #ifdef MULTI
-  float p1 = c < NC ? F[src + NC + c] : 1e9;
+  float p1 = c < NC ? FR(src + NC + c) : 1e9;
   float a2 = groupSumF(c < NC ? heavL(p1) : 0.0);
   float l2 = groupSumF(c < NC ? deltaF(p1) : 0.0);
-  if (LID == 0) { F[O_PA2 + GRP] = a2; F[O_PB2V + GRP] = l2; }
+  if (LID == 0) { FW(O_PA2 + GRP, a2); FW(O_PB2V + GRP, l2); }
 #endif
 }
 #endif
@@ -570,15 +655,15 @@ void main() {
 #ifdef MULTI
   // move each liquid's boundary by its correction: shift its level set and,
   // oppositely, that of the competing phase, so the projection keeps it
-  float a = F[src + c], b = F[src + NC + c], d = F[src + 2 * NC + c];
+  float a = FR(src + c), b = FR(src + NC + c), d = FR(src + 2 * NC + c);
   float s1 = float(sh), s2 = float(sh2);
   a += s1; if (b < d) b -= s1; else d -= s1;
   b += s2; if (a < d) a -= s2; else d -= s2;
   float m1 = min(a, min(b, d)), m3 = max(a, max(b, d)), m2 = a + b + d - m1 - m3;
   float s = 0.5 * (m1 + m2);
-  F[O_PHI + c] = a - s; F[O_PHI + NC + c] = b - s; F[O_PHI + 2 * NC + c] = d - s;
+  FW(O_PHI + c, a - s); FW(O_PHI + NC + c, b - s); FW(O_PHI + 2 * NC + c, d - s);
 #else
-  F[O_PHI + c] = F[src + c] + float(sh);
+  FW(O_PHI + c, FR(src + c) + float(sh));
 #endif
 }
 #endif
@@ -586,9 +671,9 @@ void main() {
 #ifdef K_TAU
 // viscous stresses: normal (cells) and shear (edges); no-slip walls, stress-free top
 float muAt4(int c0, int c1, int c2, int c3) { return mixProp(0.25 * (lsVec(c0) + lsVec(c1) + lsVec(c2) + lsVec(c3)), MU3()); }
-float U(int i, int j, int k) { return F[O_U + i + (NX + 1) * (j + NY * k)]; }
-float V(int i, int j, int k) { return F[O_V + i + NX * (j + (NY + 1) * k)]; }
-float W(int i, int j, int k) { return F[O_W + i + NX * (j + NY * k)]; }
+float U(int i, int j, int k) { return FR(O_U + i + (NX + 1) * (j + NY * k)); }
+float V(int i, int j, int k) { return FR(O_V + i + NX * (j + (NY + 1) * k)); }
+float W(int i, int j, int k) { return FR(O_W + i + NX * (j + NY * k)); }
 void main() {
   if (HALTED) return;
   int q = GID;
@@ -596,19 +681,19 @@ void main() {
   if (q < NC) {
     int i = q % NX, j = (q / NX) % NY, k = q / SXY;
     float mu = mixProp(lsVec(q), MU3());
-    F[O_TXX + q] = 2.0 * mu * (U(i + 1, j, k) - U(i, j, k)) * IH;
-    F[O_TYY + q] = 2.0 * mu * (V(i, j + 1, k) - V(i, j, k)) * IH;
-    F[O_TZZ + q] = 2.0 * mu * (W(i, j, k + 1) - W(i, j, k)) * IH;
+    FW(O_TXX + q, 2.0 * mu * (U(i + 1, j, k) - U(i, j, k)) * IH);
+    FW(O_TYY + q, 2.0 * mu * (V(i, j + 1, k) - V(i, j, k)) * IH);
+    FW(O_TZZ + q, 2.0 * mu * (W(i, j, k + 1) - W(i, j, k)) * IH);
     return;
   }
   q -= NC;
   if (q < NEXY) { // edge at (i h, j h, (k+.5) h)
     int i = q % (NX + 1), r = q / (NX + 1), j = r % (NY + 1), k = r / (NY + 1);
-    if (j == NY) { F[O_TXY + q] = 0.0; return; }
+    if (j == NY) { FW(O_TXY + q, 0.0); return; }
     float mu = muAt4(cclamp(i - 1, j - 1, k), cclamp(i, j - 1, k), cclamp(i - 1, j, k), cclamp(i, j, k));
     float dudy = j == 0 ? 2.0 * U(i, 0, k) * IH : (U(i, j, k) - U(i, j - 1, k)) * IH;
     float dvdx = i == 0 ? 2.0 * V(0, j, k) * IH : (i == NX ? -2.0 * V(NX - 1, j, k) * IH : (V(i, j, k) - V(i - 1, j, k)) * IH);
-    F[O_TXY + q] = mu * (dudy + dvdx);
+    FW(O_TXY + q, mu * (dudy + dvdx));
     return;
   }
   q -= NEXY;
@@ -618,23 +703,23 @@ void main() {
     float dudz = k == 0 ? 2.0 * U(i, j, 0) * IH : (k == NZ ? -2.0 * U(i, j, NZ - 1) * IH : (U(i, j, k) - U(i, j, k - 1)) * IH);
     float dwdx = i == 0 ? 2.0 * W(0, j, k) * IH : (i == NX ? -2.0 * W(NX - 1, j, k) * IH : (W(i, j, k) - W(i - 1, j, k)) * IH);
 #if NZ == 1
-    F[O_TXZ + q] = 0.0;
+    FW(O_TXZ + q, 0.0);
 #else
-    F[O_TXZ + q] = mu * (dudz + dwdx);
+    FW(O_TXZ + q, mu * (dudz + dwdx));
 #endif
     return;
   }
   q -= NEXZ;
   if (q < NEYZ) { // edge at ((i+.5) h, j h, k h)
     int i = q % NX, r = q / NX, j = r % (NY + 1), k = r / (NY + 1);
-    if (j == NY) { F[O_TYZ + q] = 0.0; return; }
+    if (j == NY) { FW(O_TYZ + q, 0.0); return; }
     float mu = muAt4(cclamp(i, j - 1, k - 1), cclamp(i, j, k - 1), cclamp(i, j - 1, k), cclamp(i, j, k));
     float dvdz = k == 0 ? 2.0 * V(i, j, 0) * IH : (k == NZ ? -2.0 * V(i, j, NZ - 1) * IH : (V(i, j, k) - V(i, j, k - 1)) * IH);
     float dwdy = j == 0 ? 2.0 * W(i, 0, k) * IH : (W(i, j, k) - W(i, j - 1, k)) * IH;
 #if NZ == 1
-    F[O_TYZ + q] = 0.0;
+    FW(O_TYZ + q, 0.0);
 #else
-    F[O_TYZ + q] = mu * (dvdz + dwdy);
+    FW(O_TYZ + q, mu * (dvdz + dwdy));
 #endif
   }
 }
@@ -652,20 +737,20 @@ void main() {
     int i = q % (NX + 1), r = q / (NX + 1), j = r % NY, k = r / NY;
     if (i == 0 || i == NX) return;
     int c = cidx(i, j, k);
-    float f = (F[O_TXX + c] - F[O_TXX + c - 1] + F[O_TXY + exy(i, j + 1, k)] - F[O_TXY + exy(i, j, k)] + F[O_TXZ + exz(i, j, k + 1)] - F[O_TXZ + exz(i, j, k)]) * IH;
-    F[O_UN + q] = F[O_U + q] + dt * f / rhoAt2(c, c - 1);
+    float f = (FR(O_TXX + c) - FR(O_TXX + c - 1) + FR(O_TXY + exy(i, j + 1, k)) - FR(O_TXY + exy(i, j, k)) + FR(O_TXZ + exz(i, j, k + 1)) - FR(O_TXZ + exz(i, j, k))) * IH;
+    FW(O_UN + q, FR(O_U + q) + dt * f / rhoAt2(c, c - 1));
   } else if (q < NU + NV) {
     q -= NU; int i = q % NX, r = q / NX, j = r % (NY + 1), k = r / (NY + 1);
     if (j == 0 || j == NY) return;
     int c = cidx(i, j, k);
-    float f = (F[O_TXY + exy(i + 1, j, k)] - F[O_TXY + exy(i, j, k)] + F[O_TYY + c] - F[O_TYY + c - NX] + F[O_TYZ + eyz(i, j, k + 1)] - F[O_TYZ + eyz(i, j, k)]) * IH;
-    F[O_VN + q] = F[O_V + q] + dt * f / rhoAt2(c, c - NX);
+    float f = (FR(O_TXY + exy(i + 1, j, k)) - FR(O_TXY + exy(i, j, k)) + FR(O_TYY + c) - FR(O_TYY + c - NX) + FR(O_TYZ + eyz(i, j, k + 1)) - FR(O_TYZ + eyz(i, j, k))) * IH;
+    FW(O_VN + q, FR(O_V + q) + dt * f / rhoAt2(c, c - NX));
   } else if (q < NU + NV + NW) {
     q -= NU + NV; int i = q % NX, r = q / NX, j = r % NY, k = r / NY;
     if (k == 0 || k == NZ) return;
     int c = cidx(i, j, k);
-    float f = (F[O_TXZ + exz(i + 1, j, k)] - F[O_TXZ + exz(i, j, k)] + F[O_TYZ + eyz(i, j + 1, k)] - F[O_TYZ + eyz(i, j, k)] + F[O_TZZ + c] - F[O_TZZ + c - SXY]) * IH;
-    F[O_WN + q] = F[O_W + q] + dt * f / rhoAt2(c, c - SXY);
+    float f = (FR(O_TXZ + exz(i + 1, j, k)) - FR(O_TXZ + exz(i, j, k)) + FR(O_TYZ + eyz(i, j + 1, k)) - FR(O_TYZ + eyz(i, j, k)) + FR(O_TZZ + c) - FR(O_TZZ + c - SXY)) * IH;
+    FW(O_WN + q, FR(O_W + q) + dt * f / rhoAt2(c, c - SXY));
   }
 }
 #endif
@@ -677,25 +762,25 @@ void main() {
   int q = GID; float rate = min(1.0, dt * 60.0), r2 = mR * mR;
   if (q < NU) {
     int i = q % (NX + 1), r = q / (NX + 1), j = r % NY;
-    if (i == 0 || i == NX) { F[O_U + q] = 0.0; return; }
-    float val = (viscOn != 0 ? F[O_UN + q] : F[O_U + q]) + gx * dt;
+    if (i == 0 || i == NX) { FW(O_U + q, 0.0); return; }
+    float val = (viscOn != 0 ? FR(O_UN + q) : FR(O_U + q)) + gx * dt;
     if (mAct > 0.5) { float dx = float(i) * HH - mX, dy = (float(j) + 0.5) * HH - mY, d2 = dx * dx + dy * dy;
       if (d2 < r2) { float w = 1.0 - d2 / r2; val += rate * w * w * (mVX - val); } }
-    F[O_U + q] = val;
+    FW(O_U + q, val);
   } else if (q < NU + NV) {
     q -= NU; int i = q % NX, r = q / NX, j = r % (NY + 1);
-    if (j == 0) { F[O_V + q] = 0.0; return; }
-    float val = (viscOn != 0 && j < NY ? F[O_VN + q] : F[O_V + q]) + gy * dt;
+    if (j == 0) { FW(O_V + q, 0.0); return; }
+    float val = (viscOn != 0 && j < NY ? FR(O_VN + q) : FR(O_V + q)) + gy * dt;
     if (mAct > 0.5) { float dx = (float(i) + 0.5) * HH - mX, dy = float(j) * HH - mY, d2 = dx * dx + dy * dy;
       if (d2 < r2) { float w = 1.0 - d2 / r2; val += rate * w * w * (mVY - val); } }
-    F[O_V + q] = val;
+    FW(O_V + q, val);
   } else if (q < NU + NV + NW) {
     q -= NU + NV; int i = q % NX, r = q / NX, j = r % NY, k = r / NY;
-    if (k == 0 || k == NZ) { F[O_W + q] = 0.0; return; }
-    float val = viscOn != 0 ? F[O_WN + q] : F[O_W + q];
+    if (k == 0 || k == NZ) { FW(O_W + q, 0.0); return; }
+    float val = viscOn != 0 ? FR(O_WN + q) : FR(O_W + q);
     if (mAct > 0.5) { float dx = (float(i) + 0.5) * HH - mX, dy = (float(j) + 0.5) * HH - mY, d2 = dx * dx + dy * dy;
       if (d2 < r2) { float w = 1.0 - d2 / r2; val += rate * w * w * (0.0 - val); } }
-    F[O_W + q] = val;
+    FW(O_W + q, val);
   }
 }
 #endif
@@ -706,29 +791,29 @@ void main() {
 void face(int ob, int oc, int q, ivec3 A, ivec3 B) {
   int ca = cidx(A.x, A.y, A.z), cb = cidx(B.x, B.y, B.z);
   int pa = phaseC(ca), pb = phaseC(cb);
-  if (pa == pb) { F[ob + q] = 1.0 / rhoP(pa); F[oc + q] = 0.0; return; }
+  if (pa == pb) { FW(ob + q, 1.0 / rhoP(pa)); FW(oc + q, 0.0); return; }
   float sa = 0.5 * (LSc(pa, ca) - LSc(pb, ca)), sb = 0.5 * (LSc(pa, cb) - LSc(pb, cb));
   float th = clamp(sa / (sa - sb), 0.0, 1.0);
   float rhoE = th * rhoP(pa) + (1.0 - th) * rhoP(pb);
   float sg = sigPair(pa, pb), J = 0.0;
   if (sg > 0.0) J = sg * ((1.0 - th) * curvPair(A.x, A.y, A.z, pa, pb) + th * curvPair(B.x, B.y, B.z, pa, pb));
-  F[ob + q] = 1.0 / rhoE; F[oc + q] = J;
+  FW(ob + q, 1.0 / rhoE); FW(oc + q, J);
 }
 void main() {
   if (HALTED) return;
   int q = GID;
   if (q < NU) {
     int i = q % (NX + 1), r = q / (NX + 1), j = r % NY, k = r / NY;
-    if (i == 0 || i == NX) { F[O_BU + q] = 0.0; F[O_CU + q] = 0.0; return; }
+    if (i == 0 || i == NX) { FW(O_BU + q, 0.0); FW(O_CU + q, 0.0); return; }
     face(O_BU, O_CU, q, ivec3(i - 1, j, k), ivec3(i, j, k));
   } else if (q < NU + NV) {
     q -= NU; int i = q % NX, r = q / NX, j = r % (NY + 1), k = r / (NY + 1);
-    if (j == 0) { F[O_BV + q] = 0.0; F[O_CV + q] = 0.0; return; }
-    if (j == NY) { F[O_BV + q] = 0.0; F[O_CV + q] = 0.0; F[O_BT + i + NX * k] = 1.0 / rhoP(phaseC(cidx(i, NY - 1, k))); return; }
+    if (j == 0) { FW(O_BV + q, 0.0); FW(O_CV + q, 0.0); return; }
+    if (j == NY) { FW(O_BV + q, 0.0); FW(O_CV + q, 0.0); FW(O_BT + i + NX * k, 1.0 / rhoP(phaseC(cidx(i, NY - 1, k)))); return; }
     face(O_BV, O_CV, q, ivec3(i, j - 1, k), ivec3(i, j, k));
   } else if (q < NU + NV + NW) {
     q -= NU + NV; int i = q % NX, r = q / NX, j = r % NY, k = r / NY;
-    if (k == 0 || k == NZ) { F[O_BW + q] = 0.0; F[O_CW + q] = 0.0; return; }
+    if (k == 0 || k == NZ) { FW(O_BW + q, 0.0); FW(O_CW + q, 0.0); return; }
     face(O_BW, O_CW, q, ivec3(i, j, k - 1), ivec3(i, j, k));
   }
 }
@@ -742,19 +827,19 @@ void main() {
   int ul = i + (NX + 1) * (j + NY * k), ur = ul + 1;
   int vb = i + NX * (j + (NY + 1) * k), vt = vb + NX;
   int wk = c, wf = c + SXY;
-  float bt = j == NY - 1 ? F[O_BT + i + NX * k] : F[O_BV + vt];
-  float ad = F[O_BU + ul] + F[O_BU + ur] + F[O_BV + vb] + bt + F[O_BW + wk] + F[O_BW + wf];
-  F[O_AD + c] = ad;
-  F[O_AX + c] = i < NX - 1 ? -F[O_BU + ur] : 0.0;
-  F[O_AY + c] = j < NY - 1 ? -F[O_BV + vt] : 0.0;
-  F[O_AZ + c] = k < NZ - 1 ? -F[O_BW + wf] : 0.0;
-  float div = F[O_U + ur] - F[O_U + ul] + F[O_V + vt] - F[O_V + vb] + F[O_W + wf] - F[O_W + wk];
-  F[O_RHS + c] = -(HH / dt) * div
-               + F[O_BU + ur] * F[O_CU + ur] - F[O_BU + ul] * F[O_CU + ul]
-               + (j < NY - 1 ? F[O_BV + vt] * F[O_CV + vt] : 0.0) - F[O_BV + vb] * F[O_CV + vb]
-               + F[O_BW + wf] * F[O_CW + wf] - F[O_BW + wk] * F[O_CW + wk];
-  F[O_DIR0 + c] = j == NY - 1 ? F[O_BT + i + NX * k] : 0.0;
-  F[O_ID0 + c] = omega / ad;
+  float bt = j == NY - 1 ? FR(O_BT + i + NX * k) : FR(O_BV + vt);
+  float ad = FR(O_BU + ul) + FR(O_BU + ur) + FR(O_BV + vb) + bt + FR(O_BW + wk) + FR(O_BW + wf);
+  FW(O_AD + c, ad);
+  FW(O_AX + c, i < NX - 1 ? -FR(O_BU + ur) : 0.0);
+  FW(O_AY + c, j < NY - 1 ? -FR(O_BV + vt) : 0.0);
+  FW(O_AZ + c, k < NZ - 1 ? -FR(O_BW + wf) : 0.0);
+  float div = FR(O_U + ur) - FR(O_U + ul) + FR(O_V + vt) - FR(O_V + vb) + FR(O_W + wf) - FR(O_W + wk);
+  FW(O_RHS + c, -(HH / dt) * div
+               + FR(O_BU + ur) * FR(O_CU + ur) - FR(O_BU + ul) * FR(O_CU + ul)
+               + (j < NY - 1 ? FR(O_BV + vt) * FR(O_CV + vt) : 0.0) - FR(O_BV + vb) * FR(O_CV + vb)
+               + FR(O_BW + wf) * FR(O_CW + wf) - FR(O_BW + wk) * FR(O_CW + wk));
+  FW(O_DIR0 + c, j == NY - 1 ? FR(O_BT + i + NX * k) : 0.0);
+  FW(O_ID0 + c, omega / ad);
 }
 #endif
 
@@ -763,12 +848,12 @@ void main() {
   if (HALTED) return;
   int c = GID; float rr = 0.0, bb = 0.0;
   if (c < NC) {
-    float b = F[O_RHS + c];
+    float b = FR(O_RHS + c);
     float r = b - applyAL(0, O_P, c % NX, (c / NX) % NY, c / SXY);
-    F[O_R + c] = r; rr = abs(r); bb = abs(b);
+    FW(O_R + c, r); rr = abs(r); bb = abs(b);
   }
   rr = groupMaxF(rr); bb = groupMaxF(bb);
-  if (LID == 0) { F[O_PR + GRP] = rr; F[O_PB2 + GRP] = bb; }
+  if (LID == 0) { FW(O_PR + GRP, rr); FW(O_PB2 + GRP, bb); }
   if (GRP == 0 && LID == 0) { S[S_DONE] = 0.0; S[S_ITERS] = 0.0; }
 }
 #endif
@@ -785,17 +870,17 @@ float cA(int l, int axis, int I, int J, int K) {
   if (axis == 0) {
     if (I + 1 >= cnx) return 0.0;
     int i = i0 + rx - 1;
-    for (int k = k0; k < k1; k++) for (int j = j0; j < j1; j++) { s += F[LAX[f] + i + fnx * (j + fny * k)]; n++; }
+    for (int k = k0; k < k1; k++) for (int j = j0; j < j1; j++) { s += FR(LAX[f] + i + fnx * (j + fny * k)); n++; }
     fac = float(ry * rz) / float(rx);
   } else if (axis == 1) {
     if (J + 1 >= cny) return 0.0;
     int j = j0 + ry - 1;
-    for (int k = k0; k < k1; k++) for (int i = i0; i < i1; i++) { s += F[LAY[f] + i + fnx * (j + fny * k)]; n++; }
+    for (int k = k0; k < k1; k++) for (int i = i0; i < i1; i++) { s += FR(LAY[f] + i + fnx * (j + fny * k)); n++; }
     fac = float(rx * rz) / float(ry);
   } else {
     if (K + 1 >= cnz) return 0.0;
     int k = k0 + rz - 1;
-    for (int j = j0; j < j1; j++) for (int i = i0; i < i1; i++) { s += F[LAZ[f] + i + fnx * (j + fny * k)]; n++; }
+    for (int j = j0; j < j1; j++) for (int i = i0; i < i1; i++) { s += FR(LAZ[f] + i + fnx * (j + fny * k)); n++; }
     fac = float(rx * ry) / float(rz);
   }
   return n > 0 ? fac * s / float(n) : 0.0;
@@ -811,7 +896,7 @@ void main() {
   float sd = 0.0; int nxz = 0;
   for (int k = K * rz; k < min(K * rz + rz, fnz); k++) for (int i = I * rx; i < min(I * rx + rx, fnx); i++) {
     nxz++;
-    for (int j = J * ry; j < min(J * ry + ry, fny); j++) sd += F[LDIR[f] + i + fnx * (j + fny * k)];
+    for (int j = J * ry; j < min(J * ry + ry, fny); j++) sd += FR(LDIR[f] + i + fnx * (j + fny * k));
   }
   float dir = sd / float(nxz) * float(rx * rz) / float(ry);
   float s = -ax - ay - az;
@@ -819,7 +904,7 @@ void main() {
   if (J > 0) s -= cA(l, 1, I, J - 1, K);
   if (K > 0) s -= cA(l, 2, I, J, K - 1);
   float ad = s + dir; if (ad <= 0.0) ad = 1e-30;
-  F[LAX[l] + c] = ax; F[LAY[l] + c] = ay; F[LAZ[l] + c] = az; F[LDIR[l] + c] = dir; F[LAD[l] + c] = ad; F[LDINV[l] + c] = omega / ad;
+  FW(LAX[l] + c, ax); FW(LAY[l] + c, ay); FW(LAZ[l] + c, az); FW(LDIR[l] + c, dir); FW(LAD[l] + c, ad); FW(LDINV[l] + c, omega / ad);
 }
 #endif
 
@@ -837,15 +922,15 @@ void main() {
   int nx = LNX[l], ny = LNY[l], nz = LNZ[l], c = GID; if (c >= nx * ny * nz) return;
   int i = c % nx, j = (c / nx) % ny, k = c / (nx * ny), sy = nx, sz = nx * ny;
   int ad = LAD[l], ax = LAX[l], ay = LAY[l], az = LAZ[l], iD = LDINV[l], b = LB[l];
-  float x0 = F[iD + c] * F[b + c];
-  float s = F[ad + c] * x0;
-  if (i + 1 < nx) s += F[ax + c] * F[iD + c + 1] * F[b + c + 1];
-  if (i > 0) s += F[ax + c - 1] * F[iD + c - 1] * F[b + c - 1];
-  if (j + 1 < ny) s += F[ay + c] * F[iD + c + sy] * F[b + c + sy];
-  if (j > 0) s += F[ay + c - sy] * F[iD + c - sy] * F[b + c - sy];
-  if (k + 1 < nz) s += F[az + c] * F[iD + c + sz] * F[b + c + sz];
-  if (k > 0) s += F[az + c - sz] * F[iD + c - sz] * F[b + c - sz];
-  F[LX[l] + c] = x0 + F[iD + c] * (F[b + c] - s);
+  float x0 = FR(iD + c) * FR(b + c);
+  float s = FR(ad + c) * x0;
+  if (i + 1 < nx) s += FR(ax + c) * FR(iD + c + 1) * FR(b + c + 1);
+  if (i > 0) s += FR(ax + c - 1) * FR(iD + c - 1) * FR(b + c - 1);
+  if (j + 1 < ny) s += FR(ay + c) * FR(iD + c + sy) * FR(b + c + sy);
+  if (j > 0) s += FR(ay + c - sy) * FR(iD + c - sy) * FR(b + c - sy);
+  if (k + 1 < nz) s += FR(az + c) * FR(iD + c + sz) * FR(b + c + sz);
+  if (k > 0) s += FR(az + c - sz) * FR(iD + c - sz) * FR(b + c - sz);
+  FW(LX[l] + c, x0 + FR(iD + c) * (FR(b + c) - s));
 }
 #endif
 
@@ -858,10 +943,10 @@ void main() {
   int src = uB == 0 ? LX[l] : LX2[l], dst = uB == 0 ? LX2[l] : LX[l];
   float dv = 0.0;
   if (c < nx * ny * nz) {
-    float xn = F[src + c] + F[LDINV[l] + c] * (F[LB[l] + c] - applyAL(l, src, c % nx, (c / nx) % ny, c / (nx * ny)));
-    F[dst + c] = xn; dv = xn * F[LB[l] + c];
+    float xn = FR(src + c) + FR(LDINV[l] + c) * (FR(LB[l] + c) - applyAL(l, src, c % nx, (c / nx) % ny, c / (nx * ny)));
+    FW(dst + c, xn); dv = xn * FR(LB[l] + c);
   }
-  if (uC == 1) { float d = groupSumF(dv); if (LID == 0) F[O_PZR + GRP] = d; }
+  if (uC == 1) { float d = groupSumF(dv); if (LID == 0) FW(O_PZR + GRP, d); }
 }
 #endif
 
@@ -871,7 +956,7 @@ void main() {
   if (pcgDone()) return;
   int l = uA, nx = LNX[l], ny = LNY[l], nz = LNZ[l], c = GID; if (c >= nx * ny * nz) return;
   int xo = uB == 0 ? LX[l] : LX2[l];
-  F[LRES[l] + c] = F[LB[l] + c] - applyAL(l, xo, c % nx, (c / nx) % ny, c / (nx * ny));
+  FW(LRES[l] + c, FR(LB[l] + c) - applyAL(l, xo, c % nx, (c / nx) % ny, c / (nx * ny)));
 }
 #endif
 
@@ -891,11 +976,11 @@ void main() {
     for (int j = ja; j <= jb; j++) {
       float wy = mgW(j, J, cny, fny); if (wy == 0.0) continue;
       float sx = 0.0;
-      for (int i = ia; i <= ib; i++) sx += mgW(i, I, cnx, fnx) * F[ro + i + fnx * (j + fny * k)];
+      for (int i = ia; i <= ib; i++) sx += mgW(i, I, cnx, fnx) * FR(ro + i + fnx * (j + fny * k));
       s += wz * wy * sx;
     }
   }
-  F[LB[l] + c] = s;
+  FW(LB[l] + c, s);
 }
 #endif
 
@@ -907,11 +992,11 @@ float yAt(int l, int xo, int i, int j, int k) {
   prolongIdx(i, cnx, nx, oI, nI); prolongIdx(j, cny, ny, oJ, nJ); prolongIdx(k, cnz, nz, oK, nK);
   float wxo = nI == oI ? 1.0 : 0.75, wyo = nJ == oJ ? 1.0 : 0.75, wzo = nK == oK ? 1.0 : 0.75;
   int xc = LX[l + 1];
-  #define XC(a, b, d) F[xc + (a) + cnx * ((b) + cny * (d))]
+  #define XC(a, b, d) FR(xc + (a) + cnx * ((b) + cny * (d)))
   float v = wzo * (wyo * (wxo * XC(oI, oJ, oK) + (1.0 - wxo) * XC(nI, oJ, oK)) + (1.0 - wyo) * (wxo * XC(oI, nJ, oK) + (1.0 - wxo) * XC(nI, nJ, oK)))
           + (1.0 - wzo) * (wyo * (wxo * XC(oI, oJ, nK) + (1.0 - wxo) * XC(nI, oJ, nK)) + (1.0 - wyo) * (wxo * XC(oI, nJ, nK) + (1.0 - wxo) * XC(nI, nJ, nK)));
   #undef XC
-  return F[xo + i + nx * (j + ny * k)] + v;
+  return FR(xo + i + nx * (j + ny * k)) + v;
 }
 void main() {
   if (HALTED) return;
@@ -922,17 +1007,17 @@ void main() {
   if (c < nx * ny * nz) {
     int i = c % nx, j = (c / nx) % ny, k = c / (nx * ny), sy = nx, sz = nx * ny;
     float y = yAt(l, src, i, j, k);
-    float s = F[LAD[l] + c] * y;
-    if (i + 1 < nx) s += F[LAX[l] + c] * yAt(l, src, i + 1, j, k);
-    if (i > 0) s += F[LAX[l] + c - 1] * yAt(l, src, i - 1, j, k);
-    if (j + 1 < ny) s += F[LAY[l] + c] * yAt(l, src, i, j + 1, k);
-    if (j > 0) s += F[LAY[l] + c - sy] * yAt(l, src, i, j - 1, k);
-    if (k + 1 < nz) s += F[LAZ[l] + c] * yAt(l, src, i, j, k + 1);
-    if (k > 0) s += F[LAZ[l] + c - sz] * yAt(l, src, i, j, k - 1);
-    float xn = y + F[LDINV[l] + c] * (F[LB[l] + c] - s);
-    F[dst + c] = xn; dv = xn * F[LB[l] + c];
+    float s = FR(LAD[l] + c) * y;
+    if (i + 1 < nx) s += FR(LAX[l] + c) * yAt(l, src, i + 1, j, k);
+    if (i > 0) s += FR(LAX[l] + c - 1) * yAt(l, src, i - 1, j, k);
+    if (j + 1 < ny) s += FR(LAY[l] + c) * yAt(l, src, i, j + 1, k);
+    if (j > 0) s += FR(LAY[l] + c - sy) * yAt(l, src, i, j - 1, k);
+    if (k + 1 < nz) s += FR(LAZ[l] + c) * yAt(l, src, i, j, k + 1);
+    if (k > 0) s += FR(LAZ[l] + c - sz) * yAt(l, src, i, j, k - 1);
+    float xn = y + FR(LDINV[l] + c) * (FR(LB[l] + c) - s);
+    FW(dst + c, xn); dv = xn * FR(LB[l] + c);
   }
-  if (uC == 1) { float d = groupSumF(dv); if (LID == 0) F[O_PZR + GRP] = d; }
+  if (uC == 1) { float d = groupSumF(dv); if (LID == 0) FW(O_PZR + GRP, d); }
 }
 #endif
 
@@ -942,19 +1027,19 @@ shared float tx[TAILN], tx2[TAILN], tb[TAILN], tr[TAILN];
 float tAx(int l, int o, int c, bool second) {
   int nx = LNX[l], ny = LNY[l], nz = LNZ[l], i = c % nx, j = (c / nx) % ny, k = c / (nx * ny), sy = nx, sz = nx * ny;
   #define TX(q) (second ? tx2[o + (q)] : tx[o + (q)])
-  float s = F[LAD[l] + c] * TX(c);
-  if (i + 1 < nx) s += F[LAX[l] + c] * TX(c + 1);
-  if (i > 0) s += F[LAX[l] + c - 1] * TX(c - 1);
-  if (j + 1 < ny) s += F[LAY[l] + c] * TX(c + sy);
-  if (j > 0) s += F[LAY[l] + c - sy] * TX(c - sy);
-  if (k + 1 < nz) s += F[LAZ[l] + c] * TX(c + sz);
-  if (k > 0) s += F[LAZ[l] + c - sz] * TX(c - sz);
+  float s = FR(LAD[l] + c) * TX(c);
+  if (i + 1 < nx) s += FR(LAX[l] + c) * TX(c + 1);
+  if (i > 0) s += FR(LAX[l] + c - 1) * TX(c - 1);
+  if (j + 1 < ny) s += FR(LAY[l] + c) * TX(c + sy);
+  if (j > 0) s += FR(LAY[l] + c - sy) * TX(c - sy);
+  if (k + 1 < nz) s += FR(LAZ[l] + c) * TX(c + sz);
+  if (k > 0) s += FR(LAZ[l] + c - sz) * TX(c - sz);
   #undef TX
   return s;
 }
 void tSweeps(int l, int count) { // result in tx
   int n = LNX[l] * LNY[l] * LNZ[l], o = TOFF[l], c = LID; bool on = c < n;
-  float id = on ? F[LDINV[l] + c] : 0.0, b = on ? tb[o + c] : 0.0, x = on ? tx[o + c] : 0.0;
+  float id = on ? FR(LDINV[l] + c) : 0.0, b = on ? tb[o + c] : 0.0, x = on ? tx[o + c] : 0.0;
   for (int s = 0; s < count; s++) {
     bool fromA = (s & 1) == 0;
     if (on) { x = x + id * (b - tAx(l, o, c, !fromA)); if (fromA) tx2[o + c] = x; else tx[o + c] = x; }
@@ -965,11 +1050,11 @@ void tSweeps(int l, int count) { // result in tx
 void main() {
   if (HALTED) return;
   if (pcgDone()) return;
-  { int n = LNX[TAIL] * LNY[TAIL] * LNZ[TAIL]; for (int c = LID; c < n; c += LSIZE) tb[TOFF[TAIL] + c] = F[LB[TAIL] + c]; }
+  { int n = LNX[TAIL] * LNY[TAIL] * LNZ[TAIL]; for (int c = LID; c < n; c += LSIZE) tb[TOFF[TAIL] + c] = FR(LB[TAIL] + c); }
   barrier();
   for (int l = TAIL; l < NLEV; l++) {
     int n = LNX[l] * LNY[l] * LNZ[l], o = TOFF[l];
-    for (int c = LID; c < n; c += LSIZE) tx[o + c] = F[LDINV[l] + c] * tb[o + c];
+    for (int c = LID; c < n; c += LSIZE) tx[o + c] = FR(LDINV[l] + c) * tb[o + c];
     barrier();
     if (l == NLEV - 1) { tSweeps(l, 2 * coarseSweeps - 1); break; }
     tSweeps(l, nu - 1);
@@ -1003,7 +1088,7 @@ void main() {
     barrier();
     tSweeps(l, nu);
   }
-  { int n = LNX[TAIL] * LNY[TAIL] * LNZ[TAIL]; for (int c = LID; c < n; c += LSIZE) F[LX[TAIL] + c] = tx[TOFF[TAIL] + c]; }
+  { int n = LNX[TAIL] * LNY[TAIL] * LNZ[TAIL]; for (int c = LID; c < n; c += LSIZE) FW(LX[TAIL] + c, tx[TOFF[TAIL] + c]); }
 }
 #endif
 
@@ -1012,8 +1097,8 @@ void main() {
   if (HALTED) return;
   if (pcgDone()) return;
   int k = uA; double sn = sumPartials(O_PZR, NGC); int c = GID;
-  if (k == 0) { if (c < NC) F[O_S + c] = F[O_Z + c]; }
-  else { double beta = sn / S[S_SIG + ((k - 1) & 1)]; if (c < NC) F[O_S + c] = F[O_Z + c] + float(beta) * F[O_S + c]; }
+  if (k == 0) { if (c < NC) FW(O_S + c, FR(O_Z + c)); }
+  else { double beta = sn / S[S_SIG + ((k - 1) & 1)]; if (c < NC) FW(O_S + c, FR(O_Z + c) + float(beta) * FR(O_S + c)); }
   if (GRP == 0 && LID == 0) S[S_SIG + (k & 1)] = sn;
 }
 #endif
@@ -1023,9 +1108,9 @@ void main() {
   if (HALTED) return;
   if (pcgDone()) return;
   int c = GID; float d = 0.0;
-  if (c < NC) { float q = applyAL(0, O_S, c % NX, (c / NX) % NY, c / SXY); F[O_Q + c] = q; d = q * F[O_S + c]; }
+  if (c < NC) { float q = applyAL(0, O_S, c % NX, (c / NX) % NY, c / SXY); FW(O_Q + c, q); d = q * FR(O_S + c); }
   d = groupSumF(d);
-  if (LID == 0) F[O_PSQ + GRP] = d;
+  if (LID == 0) FW(O_PSQ + GRP, d);
 }
 #endif
 
@@ -1036,9 +1121,9 @@ void main() {
   int k = uA; double sq = sumPartials(O_PSQ, NGC);
   float alpha = float(S[S_SIG + ((k - 1) & 1)] / sq);
   int c = GID; float rr = 0.0;
-  if (c < NC) { F[O_P + c] += alpha * F[O_S + c]; float r = F[O_R + c] - alpha * F[O_Q + c]; F[O_R + c] = r; rr = abs(r); }
+  if (c < NC) { FW(O_P + c, FR(O_P + c) + (alpha * FR(O_S + c))); float r = FR(O_R + c) - alpha * FR(O_Q + c); FW(O_R + c, r); rr = abs(r); }
   rr = groupMaxF(rr);
-  if (LID == 0) F[O_PR + GRP] = rr;
+  if (LID == 0) FW(O_PR + GRP, rr);
 }
 #endif
 
@@ -1054,20 +1139,20 @@ void main() {
   }
   if (q < NU) {
     int i = q % (NX + 1), r = q / (NX + 1), j = r % NY, k = r / NY;
-    if (i == 0 || i == NX) { F[O_U + q] = 0.0; return; }
+    if (i == 0 || i == NX) { FW(O_U + q, 0.0); return; }
     int c = cidx(i, j, k);
-    F[O_U + q] -= k0 * F[O_BU + q] * (F[O_P + c] - F[O_P + c - 1] + F[O_CU + q]);
+    FW(O_U + q, FR(O_U + q) - (k0 * FR(O_BU + q) * (FR(O_P + c) - FR(O_P + c - 1) + FR(O_CU + q))));
   } else if (q < NU + NV) {
     q -= NU; int i = q % NX, r = q / NX, j = r % (NY + 1), k = r / (NY + 1);
-    if (j == 0) { F[O_V + q] = 0.0; return; }
-    if (j == NY) { F[O_V + q] -= k0 * F[O_BT + i + NX * k] * (0.0 - F[O_P + cidx(i, NY - 1, k)]); return; }
+    if (j == 0) { FW(O_V + q, 0.0); return; }
+    if (j == NY) { FW(O_V + q, FR(O_V + q) - (k0 * FR(O_BT + i + NX * k) * (0.0 - FR(O_P + cidx(i, NY - 1, k))))); return; }
     int c = cidx(i, j, k);
-    F[O_V + q] -= k0 * F[O_BV + q] * (F[O_P + c] - F[O_P + c - NX] + F[O_CV + q]);
+    FW(O_V + q, FR(O_V + q) - (k0 * FR(O_BV + q) * (FR(O_P + c) - FR(O_P + c - NX) + FR(O_CV + q))));
   } else if (q < NU + NV + NW) {
     q -= NU + NV; int i = q % NX, r = q / NX, j = r % NY, k = r / NY;
-    if (k == 0 || k == NZ) { F[O_W + q] = 0.0; return; }
+    if (k == 0 || k == NZ) { FW(O_W + q, 0.0); return; }
     int c = cidx(i, j, k);
-    F[O_W + q] -= k0 * F[O_BW + q] * (F[O_P + c] - F[O_P + c - SXY] + F[O_CW + q]);
+    FW(O_W + q, FR(O_W + q) - (k0 * FR(O_BW + q) * (FR(O_P + c) - FR(O_P + c - SXY) + FR(O_CW + q))));
   }
 }
 #endif
@@ -1079,11 +1164,11 @@ void main() {
   if (c < NC && PHI(c % NX, (c / NX) % NY, c / SXY) <= 0.0) {
     int i = c % NX, j = (c / NX) % NY, k = c / SXY;
     int ul = i + (NX + 1) * (j + NY * k), vb = i + NX * (j + (NY + 1) * k);
-    m = max(max(abs(F[O_U + ul]), abs(F[O_U + ul + 1])), max(abs(F[O_V + vb]), abs(F[O_V + vb + NX])));
-    m = max(m, max(abs(F[O_W + c]), abs(F[O_W + c + SXY])));
+    m = max(max(abs(FR(O_U + ul)), abs(FR(O_U + ul + 1))), max(abs(FR(O_V + vb)), abs(FR(O_V + vb + NX))));
+    m = max(m, max(abs(FR(O_W + c)), abs(FR(O_W + c + SXY))));
   }
   m = groupMaxF(m);
-  if (LID == 0) F[O_PUL + GRP] = m;
+  if (LID == 0) FW(O_PUL + GRP, m);
 }
 #endif
 
@@ -1094,29 +1179,29 @@ void main() {
   float cap = max(capF * ul, 1.0);
   int q = GID; float m = 0.0;
   if (q < NU) {
-    float u = F[O_U + q];
+    float u = FR(O_U + q);
     if (uB == 1 && abs(u) > cap) {
       int i = q % (NX + 1), r = q / (NX + 1), j = r % NY, k = r / NY;
-      if (i > 0 && i < NX && PHI(i - 1, j, k) > 0.0 && PHI(i, j, k) > 0.0) { u = sign(u) * cap; F[O_U + q] = u; atomicAdd(IC[0], 1); }
+      if (i > 0 && i < NX && PHI(i - 1, j, k) > 0.0 && PHI(i, j, k) > 0.0) { u = sign(u) * cap; FW(O_U + q, u); atomicAdd(IC[0], 1); }
     }
     m = abs(u);
   } else if (q < NU + NV) {
-    int qq = q - NU; float v = F[O_V + qq];
+    int qq = q - NU; float v = FR(O_V + qq);
     if (uB == 1 && abs(v) > cap) {
       int i = qq % NX, r = qq / NX, j = r % (NY + 1), k = r / (NY + 1);
-      if (j > 0 && PHI(i, j - 1, k) > 0.0 && (j == NY || PHI(i, j, k) > 0.0)) { v = sign(v) * cap; F[O_V + qq] = v; atomicAdd(IC[0], 1); }
+      if (j > 0 && PHI(i, j - 1, k) > 0.0 && (j == NY || PHI(i, j, k) > 0.0)) { v = sign(v) * cap; FW(O_V + qq, v); atomicAdd(IC[0], 1); }
     }
     m = abs(v);
   } else if (q < NU + NV + NW) {
-    int qq = q - NU - NV; float w = F[O_W + qq];
+    int qq = q - NU - NV; float w = FR(O_W + qq);
     if (uB == 1 && abs(w) > cap) {
       int i = qq % NX, r = qq / NX, j = r % NY, k = r / NY;
-      if (k > 0 && k < NZ && PHI(i, j, k - 1) > 0.0 && PHI(i, j, k) > 0.0) { w = sign(w) * cap; F[O_W + qq] = w; atomicAdd(IC[0], 1); }
+      if (k > 0 && k < NZ && PHI(i, j, k - 1) > 0.0 && PHI(i, j, k) > 0.0) { w = sign(w) * cap; FW(O_W + qq, w); atomicAdd(IC[0], 1); }
     }
     m = abs(w);
   }
   m = groupMaxF(m);
-  if (LID == 0) F[O_PUA + GRP] = m;
+  if (LID == 0) FW(O_PUA + GRP, m);
   if (GRP == 0 && LID == 0) S[S_UMAXL] = double(ul);
 }
 #endif

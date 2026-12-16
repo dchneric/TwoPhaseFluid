@@ -502,7 +502,7 @@ static const wchar_t* GRID_NAMES[] = { L"96 \u00D7 60 (fast)", L"128 \u00D7 80",
   L"3D deep 48\u00D730\u00D724 (interactive)", L"3D deep 64\u00D740\u00D732 (fine)", L"3D deep 96\u00D760\u00D748 (very fine, replay)",
   L"3D slim 64\u00D740\u00D716", L"3D slim 96\u00D760\u00D724 (replay)", L"3D slim 128\u00D780\u00D732 (replay)",
   L"2D 768 \u00D7 480 (offline)", L"3D deep 112\u00D770\u00D756 (offline)", L"3D deep 128\u00D780\u00D764 (offline)",
-  L"3D deep 160\u00D7100\u00D780 (offline, large GPU)" };
+  L"3D deep 160\u00D7100\u00D780 (offline)" };
 // Offline grids are too slow to watch live: the run is computed without interaction for the chosen
 // length, with a progress bar, and then played back.
 static const bool GRID_OFFLINE[] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1 };

@@ -44,6 +44,9 @@ class GpuSolver3D {
   size_t pendingSnapshots() const { return snaps.size(); }
   void profileStep(int pcgIters);
 
+  double fieldMB() const { return total * 4.0 / 1048576.0; }
+  int fieldBuffers() const { return (int)bufF.size(); }
+
   enum K { K_DT, K_START, K_EXT, K_ADV1, K_ADV2P, K_ADV2V, K_RIPREP, K_RIUPD, K_VOLSUM, K_VOLAPPLY, K_TAU, K_VISCUPD,
            K_FORCES, K_PFACES, K_PCELLS, K_PCGINIT, K_MGBUILD, K_SMOOTH0, K_JAC, K_RESID, K_RESTRICT, K_PROLONG, K_TAIL,
            K_PCGS, K_PCGAQ, K_PCGUPD, K_PROJECT, K_UMAX, K_AIRCAP, K_COUNT };
@@ -53,7 +56,9 @@ class GpuSolver3D {
   struct Snap { GLuint buf = 0; GLsync fence = nullptr; GLuint q0 = 0, q1 = 0; bool timed = false; double target = 0; int tag = 0; };
   struct Lv { int nx, ny, nz, n; size_t Ad, Ax, Ay, Az, iD, dir, x, x2, b, res; };
   Prog prog[K_COUNT];
-  GLuint bufF = 0, bufS = 0, bufI = 0, bufP = 0, chunkQ = 0;
+  // The float fields: one buffer, or on big grids several of 2^fShift floats each (fShift 0 = one buffer).
+  std::vector<GLuint> bufF; int fShift = 0;
+  GLuint bufS = 0, bufI = 0, bufP = 0, chunkQ = 0;
   bool chunkTimed = false, profiling = false;
   std::vector<std::pair<int, GLuint>> profQ;
   std::deque<Snap> snaps; std::vector<GLuint> freeBufs;
@@ -65,6 +70,18 @@ class GpuSolver3D {
   size_t oTXX, oTYY, oTZZ, oTXY, oTXZ, oTYZ, oGXP, oGXM, oGYP, oGYM, oGZP, oGZM;
   size_t oPA, oPB, oPR, oPB2, oPZR, oPSQ, oPUL, oPUA, oPA2, oPB2V;
   double umaxL = 0, umaxA = 0;
+
+  // Run fn(buffer, byte offset in it, floats, floats already done) over the pieces of [off, off + n).
+  template <class Fn> void forPieces(size_t off, size_t n, Fn fn) const {
+    size_t done = 0;
+    while (done < n) {
+      const size_t a = off + done, b = fShift ? a >> fShift : 0, lo = fShift ? a & ((size_t(1) << fShift) - 1) : a;
+      const size_t cnt = fShift ? std::min(n - done, (size_t(1) << fShift) - lo) : n;
+      fn(bufF[b], lo * 4, cnt, done); done += cnt;
+    }
+  }
+  void putF(size_t off, const std::vector<float>& f);
+  void getF(size_t off, size_t n, float* out);
 
   std::string prelude() const;
   void compileAll();

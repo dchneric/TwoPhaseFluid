@@ -237,24 +237,32 @@ wall-clock time.
 | 3D slim 128 × 80 × 32 | ~0.015× RT |
 | 2D section, two liquids, 128 × 80 | ~0.3–0.7× RT |
 | Offline 3D 112 × 70 × 56 (439 k cells), two liquids | ~0.015–0.02× RT |
-| Offline 3D 128 × 80 × 64 (655 k cells), one or two liquids | 0.4–0.8 s per step, ~0.005–0.008× RT |
-| Offline 3D 160 × 100 × 80 (1.28 M cells) | 0.7–1.2 s per step, ~0.003–0.005× RT |
+| Offline 3D 128 × 80 × 64 (655 k cells), one or two liquids | 0.4–0.9 s per step, ~0.004–0.008× RT |
+| Offline 3D 160 × 100 × 80 (1.28 M cells), one or two liquids | 0.7–1.7 s per step, ~0.002–0.005× RT |
 
 **Offline runs.** Grids this fine are computed without interaction for a set
 length of simulated time and then played back. Two details make that work:
 - **The UI thread never waits on the GPU.** The simulation keeps several seconds of work queued, and any GL call from the UI thread would wait behind it. The UI asks for a preview every 1.5 s; the simulation then stops queueing, lets its queue drain (each queued chunk ends with a fenced snapshot, so no snapshot pending means no work pending), and the UI draws and releases it. Each chunk is flushed when queued, since commands that are never flushed never run.
 - **No frame is lost.** A chunk is sized from the last time step; when the flow speeds up and the time step shrinks, a chunk can stop short of its frame time and that frame is not recorded. Steps issued after the GPU reaches the target exit at once, so offline chunks get twice the estimated steps plus 4.
 
-**GPU memory.** The solver keeps all fields in one storage buffer of about 63
-floats per cell (one liquid) or 87 (two liquids). It is allocated with
-immutable GPU-only storage (`glBufferStorage`). Even so, on this 4 GB card with
-2.8 GB taken by other programs, the driver placed the 229 MB buffer of a
-two-liquid 128 × 80 × 64 run in shared system memory every time in the app
-(sometimes in the test driver too, where a step then took 18 s instead of
-0.8 s). The 153 MB buffer at 112 × 70 × 56 and the 166 MB one-liquid buffer at
-128 × 80 × 64 went to video memory. The app reports a run that makes no
-progress for 45 s. Splitting the fields over several smaller buffers would
-lift this limit; the shaders currently address one buffer.
+**GPU memory.** The solver needs about 63 floats per cell with one liquid and
+87 with two: 160 / 220 MB at 128 × 80 × 64 and 312 / 429 MB at
+160 × 100 × 80. The storage is immutable and GPU-only (`glBufferStorage`), but
+the driver still has to find room for each allocation as a whole. On this
+4 GB card, with 2.8 GB taken by other programs, it put a single 220 MB buffer
+(two liquids at 128 × 80 × 64) in shared system memory every time, and a step
+took 18 s instead of 0.9 s. Above 192 MB the fields are therefore split over
+up to 8 buffers of 64 MB (2²⁴ floats). Every field access in the shaders goes
+through `FR(a)` / `FW(a, v)`, which pick the buffer from the top bits of the
+flat address (`a >> FSHIFT`) and index it with the rest; below the threshold
+these are plain one-buffer accesses. With the split, two liquids at
+128 × 80 × 64 (4 buffers) and 160 × 100 × 80 (7 buffers) run in video memory
+on the same machine. The buffer choice costs about 20 % per step on grids that
+would have fitted anyway (measured at 96 × 60 × 48 and 128 × 80 × 64), hence
+the threshold. Results are identical either way: all the 3D and two-liquid
+tests in § 8 give the same digits with every grid forced into split buffers
+(`TP_FSPLIT_MB=1`). The app still reports a run that makes no progress for
+45 s.
 
 - **The GPU pulls ahead from about 256 × 160 in 2D.** Below that, the fixed costs of round trips and dispatches on this entry-level card dominate, and the fine-level smoothing is bandwidth-bound. A stronger GPU would widen the gap.
 - **Real time is out of reach at fine grids on any back end.** The time step shrinks with h (CFL, and the capillary limit ∝ h^1.5), so the work per simulated second grows roughly as n^1.5. The app records frames and replays them at true speed.
@@ -266,7 +274,7 @@ lift this limit; the shaders currently address one buffer.
 - **Open top:** liquid that splashes over the top of the tank leaves the simulation; the volume targets account for it.
 - **2D sections** are planar flows: bubbles and drops are cylinders through the depth.
 - **Interface damping:** growth rates at liquid–liquid interfaces come out 3–4 % low in the Rayleigh–Taylor test, independent of the grid (§ 8).
-- **GPU memory:** the largest offline grids need several hundred MB of free video memory in one block (§ 9).
+- **GPU memory:** the offline grids need 110–430 MB of free video memory, in pieces of up to 192 MB (§ 9). With less, the driver moves part of it to shared system memory and the run slows to a crawl.
 
 ## References
 

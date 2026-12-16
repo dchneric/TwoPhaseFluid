@@ -77,6 +77,7 @@ static void dam3(int nx, int ny, int nz) {
 }
 static void bench3(int nx, int ny, int nz, double simSeconds, int scene) {
   GpuSolver3D G(nx, ny, nz, 0.6, 0);
+  logf("  fields %.0f MB in %d GPU buffer(s)", G.fieldMB(), G.fieldBuffers());
   G.load(makeScene3D(scene, nx, ny, nz, G.h));
   const double frameDt = 1.0 / 30; double dtEst = 1e-3; int iters = 30, frame = 0, collected = 0;
   double t0 = wallMs(), gpuMs = 0, steps = 0, itSum = 0, itMax = 0, unconv = 0, umax = 0;
@@ -161,6 +162,7 @@ static void rtMP(int nx, int ny, double a0 = 0.0005, double kaMax = 0.25) {
 }
 static void benchMP(int nx, int ny, int nz, int l2, int scene, double simSeconds) {
   GpuSolver3D G(nx, ny, nz, 0.6, 0, l2);
+  logf("  fields %.0f MB in %d GPU buffer(s)", G.fieldMB(), G.fieldBuffers());
   G.load(makeScene3D(scene, nx, ny, nz, G.h, l2));
   const double v10 = G.volTarget, v20 = G.volTarget2;
   const double frameDt = 1.0 / 30; double dtEst = 1e-3; int iters = 60, frame = 0, collected = 0;
