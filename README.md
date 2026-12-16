@@ -35,6 +35,7 @@ Computed without interaction, then played back (see [Offline runs](#controls)).
 | | |
 |---|---|
 | ![Rayleigh-Taylor fingers at 112 x 70 x 56](docs/gallery/fingers_hd.webp)<br>**Rayleigh–Taylor fingers** · 3D, 112 × 70 × 56 (439 k cells), fluorinated oil on water · offline | ![Corner dam break at 128 x 80 x 64](docs/gallery/corner_hd.webp)<br>**Corner dam break** · 3D, 128 × 80 × 64 (655 k cells) · offline |
+| ![Rayleigh-Taylor fingers at 160 x 100 x 80](docs/gallery/fingers_xl.webp)<br>**Rayleigh–Taylor fingers, finest grid** · 3D, 160 × 100 × 80 (1.28 M cells), fluorinated oil on water · offline, 14 min for 2 s | |
 
 ## Features
 
