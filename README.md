@@ -67,7 +67,7 @@ Outputs `bin\Release\TwoPhaseTank.exe` and `bin\Release\tests.exe`. Needs
 Visual Studio 2022 (or Build Tools) with the C++ desktop workload.
 
 A prebuilt `TwoPhaseTank.exe` is on the
-[Releases page](https://github.com/dchneric/TwoPhaseFluid/releases).
+[Releases page](https://github.com/bbbq0/TwoPhaseFluid/releases).
 
 ## Controls
 
